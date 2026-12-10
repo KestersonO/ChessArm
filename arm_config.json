@@ -1,0 +1,52 @@
+{
+  "driver": "gpio",
+  "servos": {
+    "base": {"pin": 17, "offset": 90, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
+    "shoulder": {"pin": 18, "offset": 10, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
+    "elbow": {"pin": 27, "offset": 135, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
+    "claw": {
+      "pin": 22,
+      "min_pulse_us": 500,
+      "max_pulse_us": 2500,
+      "open_angle": 60,
+      "closed_angle": 115,
+      "closed_angles": {"pawn": 118, "knight": 112, "bishop": 115, "rook": 110, "queen": 112, "king": 110}
+    }
+  },
+  "geometry": {
+    "base_height": 38.92,
+    "upper_arm": 100,
+    "forearm": 107.6,
+    "elbow_mode": "absolute",
+    "claw_mount": "rigid",
+    "tool_length": 27,
+    "tool_drop": 0
+  },
+  "board": {
+    "square_size": 20.9,
+    "arm_side": "black",
+    "near_edge_distance": 37.25,
+    "side_offset": 0
+  },
+  "heights": {
+    "tallest_piece": 50.64,
+    "clearance": 10,
+    "grip": {"pawn": 25, "knight": 29.09, "bishop": 31.72, "rook": 27, "queen": 34, "king": 37.31},
+    "release_extra": 2
+  },
+  "graveyard": {
+    "first": [50.45, -100],
+    "col_step": [20.9, 0],
+    "row_step": [0, -20.9],
+    "columns": 5,
+    "slots": 15
+  },
+  "home": [100, 0, 130],
+  "motion": {
+    "step_mm": 5,
+    "step_delay": 0.02,
+    "settle_delay": 0.3,
+    "claw_delay": 0.4,
+    "claw_close_steps": 10
+  }
+}

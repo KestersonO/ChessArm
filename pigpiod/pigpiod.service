@@ -1,0 +1,9 @@
+[Unit]
+Description=Pigpio daemon (servo pulses for the chess arm)
+
+[Service]
+Type=forking
+ExecStart=@PIGPIOD@ -l
+
+[Install]
+WantedBy=multi-user.target
