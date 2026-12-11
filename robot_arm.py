@@ -647,13 +647,32 @@ def build_arm(config_path: str = DEFAULT_CONFIG, simulate: bool = False,
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Calibrate and test the chess robot arm.")
+    commands = """commands:
+  check                  check every square is reachable (add --sim: nothing moves)
+  servo NAME ANGLE       set one servo (base, shoulder, elbow, claw) to an angle 0-180
+  home                   move to the home position
+  hover SQUARE [PIECE]   hover over a square, e.g. hover e4
+  touch SQUARE [PIECE]   lower to a piece's grab height, e.g. touch e8 king
+  claw open|close [PIECE]  open, or close and squeeze, the claw
+  move FROM TO           pick up a piece and put it down, e.g. move e7 e5
+
+examples:
+  python3 robot_arm.py --sim check
+  python3 robot_arm.py servo claw 90
+  python3 robot_arm.py hover e4"""
+    ap = argparse.ArgumentParser(description="Calibrate and test the chess robot arm.",
+                                 epilog=commands,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--sim", action="store_true", help="No hardware; just print motions")
-    ap.add_argument("command", choices=["check", "servo", "home", "hover", "touch",
-                                        "claw", "move"])
+    ap.add_argument("command", nargs="?", choices=["check", "servo", "home", "hover",
+                                                   "touch", "claw", "move"])
     ap.add_argument("args", nargs="*")
     a = ap.parse_args()
+    if a.command is None:
+        print("Tell robot_arm.py what to do.\n")
+        ap.print_help()
+        return 1
 
     arm, executor = build_arm(a.config, simulate=a.sim, verbose=True)
     try:
