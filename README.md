@@ -15,14 +15,12 @@ Keep the whole `chess-arm` folder together on the Pi, for example at
 ├── stockfish_player.py   # the game: run this to play
 ├── robot_arm.py          # arm control + calibration/test commands
 ├── arm_config.json       # your arm's pins, measurements and board position
-├── chess/                # python-chess 1.11.2 (bundled, GPL-3.0; no install needed)
-├── pigpio.py             # pigpio's Python module (bundled; no install needed)
-└── pigpiod/              # optional: builds/installs the pigpio daemon offline (section 2b-alt)
+└── chess/                # python-chess 1.11.2 (bundled, GPL-3.0; no install needed)
 ```
 
-Python finds `chess/` and `pigpio.py` because they sit next to the scripts,
-so **python-chess and python3-pigpio don't need installing**. Keep the folder
-together; it can have any name and be anywhere.
+Python finds `chess/` because it sits next to the scripts, so
+**python-chess doesn't need installing**. Keep the folder together; it can
+have any name and be anywhere.
 
 ### Copying the folder onto the Pi (no internet needed)
 
@@ -56,53 +54,40 @@ Use your Pi's username and hostname if they aren't `pi` / `raspberrypi`.
 
 ## 2. Software on the Pi
 
-Two things must be installed system-wide: **Stockfish** and the **pigpio
-daemon** (`pigpiod`). Check what's already there:
+The servos are driven with no daemon: the claw and shoulder use the Pi's two
+**hardware PWM** channels (steady pulses), and the base and forearm use
+**lgpio** (software-timed pulses). pigpio / `pigpiod` is not used.
+
+### 2a. Check what's installed
 
 ```bash
-ls /usr/games/stockfish /usr/bin/stockfish 2>/dev/null; which pigpiod
+ls /usr/games/stockfish /usr/bin/stockfish 2>/dev/null; python3 -c "import lgpio; print('lgpio OK')"
 ```
 
-Raspberry Pi OS with desktop usually has `pigpiod` already. If both show up,
-skip to **2c**.
+Raspberry Pi OS Bookworm and newer include lgpio. If both show up, skip to **2c**.
 
-### 2a. Easiest: give the Pi internet for 5 minutes
+### 2b. Install anything missing
 
-Turn on your phone's hotspot, connect the Pi to it (Wi-Fi icon on the
-desktop, or `sudo raspi-config` → System Options → Wireless LAN), then:
+**With internet for a few minutes** (e.g. your phone's hotspot):
 
 ```bash
 sudo apt update
 ```
 ```bash
-sudo apt install stockfish pigpio
+sudo apt install stockfish python3-lgpio
 ```
 
-You can disconnect afterwards; nothing else needs the internet.
-
-### 2b. Fully offline: bring the packages on a USB stick
-
-On the Pi, find its OS version and type:
+**Fully offline:** on the Pi, find its OS version and type:
 
 ```bash
 grep VERSION_CODENAME /etc/os-release; dpkg --print-architecture
 ```
 
-This prints e.g. `bookworm` and `arm64` (or `bullseye`, `armhf`).
-
-On a computer with internet, download the `.deb` files for **that exact
-version and type** and put them on the USB stick in a folder called `debs`:
-
-- **Stockfish:** `https://packages.debian.org/<version>/<type>/stockfish/download`
-  (e.g. `https://packages.debian.org/bookworm/arm64/stockfish/download`),
-  then pick any mirror link.
-- **pigpio daemon** (only if `which pigpiod` printed nothing): from
-  `https://archive.raspberrypi.com/debian/pool/main/p/pigpio/`, the files
-  starting `pigpiod_` and `libpigpio1_` whose names contain your version's
-  build and your type (e.g. `..._arm64.deb`). Pick the newest pair with
-  matching version numbers.
-
-On the Pi, with the stick plugged in:
+On a computer with internet, download the `.deb` files for that exact
+version and type from `https://packages.debian.org/<version>/<type>/<package>/download`
+(e.g. `https://packages.debian.org/bookworm/arm64/python3-lgpio/download`).
+You need `python3-lgpio` and `liblgpio1` (and `stockfish` if it's missing).
+Put them in a folder called `debs` on a USB stick, then on the Pi:
 
 ```bash
 cp -r /media/$USER/*/debs ~/
@@ -111,40 +96,57 @@ cp -r /media/$USER/*/debs ~/
 sudo apt install ~/debs/*.deb
 ```
 
-If it says a dependency is missing, it names the package. Download that
-one the same way and run the install again.
+If it says a dependency is missing, it names the package. Download that one
+the same way and run the install again.
 
-### 2b-alt. Using the bundled `pigpiod` folder
+### 2c. Turn on hardware PWM (once)
 
-The GitHub repository and `chess-arm-with-pigpiod.zip` include a `pigpiod` folder with pigpio's source code (v79,
-public domain) and a script that builds and installs the daemon on the Pi,
-with no internet. Raspberry Pi OS includes the C compiler it needs.
+Open the boot config:
 
 ```bash
-cd ~/chess-arm/pigpiod && bash install_pigpiod.sh
+sudo nano /boot/firmware/config.txt
 ```
 
-It asks for your password (it uses `sudo`). It then:
+(On older Raspberry Pi OS, Bullseye and earlier, it's `/boot/config.txt`.)
+Add this line at the very end, save (Ctrl+O, Enter) and exit (Ctrl+X):
 
-- skips the build if `pigpiod` is already installed,
-- otherwise builds it (about a minute) and installs it to `/usr/local/bin`,
-- sets it to start at boot and starts it now.
+```
+dtoverlay=pwm-2chan
+```
 
-If it finishes with `pigpiod is running`, skip 2c.
-
-### 2c. Start the pigpio daemon (now and at every boot)
+Reboot:
 
 ```bash
-sudo systemctl enable --now pigpiod
+sudo reboot
 ```
 
-Check it is running (should say `active (running)`):
+Check it worked (should list `pwmchip0`):
 
 ```bash
-systemctl status pigpiod
+ls /sys/class/pwm/
 ```
 
-If Stockfish ends up somewhere other than `/usr/games` or `/usr/bin`, tell the
+Notes:
+
+- This uses the same hardware as the **3.5 mm headphone jack**, so analog
+  audio stops working. HDMI and Bluetooth audio are unaffected.
+- If the game says it can't set up hardware PWM, add your user to the `gpio`
+  group, then log out and back in:
+  ```bash
+  sudo usermod -aG gpio $USER
+  ```
+- If hardware PWM isn't on, everything still works, but the claw and shoulder
+  use software pulses too. The game prints a note when that happens.
+
+### 2d. If you set up pigpiod before
+
+It's no longer needed. Stop it so it can't interfere with the servo pins:
+
+```bash
+sudo systemctl disable --now pigpiod
+```
+
+If Stockfish is somewhere other than `/usr/games` or `/usr/bin`, tell the
 program where it is with `--path`, e.g.
 `python3 stockfish_player.py --arm --path /home/pi/stockfish`.
 
@@ -157,10 +159,13 @@ program where it is with `--path`, e.g.
 | Base (rotation)    | 17         | 11           |
 | Shoulder (mid arm) | 18         | 12           |
 | Forearm (elbow)    | 27         | 13           |
-| Claw               | 22         | 15           |
+| Claw               | 19         | 35           |
 
-- Servo **signal** wires go to the GPIO pins above. To use other pins, change
-  `"pin"` in `arm_config.json`.
+- Servo **signal** wires go to the GPIO pins above. GPIO 18 and 19 are the
+  hardware PWM pins, giving the steadiest pulses, so they're used for the
+  servos that hold still under load: the shoulder (holding the arm up) and
+  the claw (squeezing a piece). Any other pin works for the base and forearm;
+  change `"pin"` in `arm_config.json` if you use different ones.
 - Servo **power** (red/black) goes to a **separate 5–6 V supply** that can give
   a few amps, **not** the Pi's 5 V pin. The servos will brown out or reset
   the Pi otherwise.
@@ -403,9 +408,12 @@ the piece before it opens the claw, then tells you which move to finish by hand.
 
 | Problem | Fix |
 |---------|-----|
-| `Cannot reach pigpiod` | `sudo systemctl enable --now pigpiod` (install it first: see section 2). |
+| `lgpio not installed` | `sudo apt install python3-lgpio` (see section 2b). |
+| `Cannot set up hardware PWM` | Add your user to the `gpio` group (section 2c), or run with `sudo`. |
+| Note about software pulses on GPIO 18/19 | Hardware PWM isn't on: see section 2c. |
+| Base or forearm servo twitches slightly | Normal for software pulses. If it's bad, check the servo supply can give enough current. |
 | `Stockfish not found` | `sudo apt install stockfish` |
-| `No module named 'chess'` or `'pigpio'` | Run the scripts from inside the `chess-arm` folder with its `chess/` folder and `pigpio.py` next to them. |
+| `No module named 'chess'` | Run the scripts from inside the `chess-arm` folder with its `chess/` folder next to them. |
 | Servos twitch or the Pi resets | Use a separate servo supply and share its ground with the Pi. |
 | `check` reports a square unreachable | The arm can reach every square, so a number is off. **"out of reach":** an arm length or a board position. **"servo would need X°":** that servo's `offset`/`direction`/`min_angle`/`max_angle`. **"elbow would bend to X°":** widen or delete `elbow_bend_limits`. |
 | Arm lands beside the square | Re-check `near_edge_distance` / `side_offset` (or switch to measured a1/h1/a8 centres) and the base/shoulder offsets. |
