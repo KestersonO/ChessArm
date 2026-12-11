@@ -14,6 +14,8 @@ Setup on Raspberry Pi OS:
 Run:
     python3 stockfish_player.py
     python3 stockfish_player.py --time 0.5 --skill 10 --color black
+    python3 stockfish_player.py --elo 1500     # play at about 1500 rating
+    (with neither --skill nor --elo, you're asked for the difficulty at startup)
     python3 stockfish_player.py --arm          # robot arm makes Stockfish's moves
     python3 stockfish_player.py --arm --sim    # same, but only prints the arm motions
 
@@ -54,18 +56,49 @@ class MoveParser:
         return move
 
 
+class Difficulty:
+    """How strong Stockfish plays: a skill level (0-20) or a target Elo rating.
+
+    Typed as one number: 0-20 is a skill level, anything higher an Elo rating
+    (e.g. 1500). "skill 5" or "elo 1500" also work.
+    """
+
+    MAX_SKILL = 20
+
+    def __init__(self, skill: int = None, elo: int = None):
+        if (skill is None) == (elo is None):
+            raise ValueError("Give either a skill level or an Elo rating.")
+        self.skill = skill
+        self.elo = elo
+
+    @classmethod
+    def parse(cls, text: str) -> "Difficulty":
+        words = text.strip().lower().split()
+        kind = words[0] if words and words[0] in ("skill", "elo") else None
+        number = words[-1] if words else ""
+        if not number.isdigit() or len(words) > (2 if kind else 1):
+            raise ValueError("Enter a whole number: a skill level 0-20, "
+                             "or an Elo rating such as 1500.")
+        n = int(number)
+        if kind == "elo" or (kind is None and n > cls.MAX_SKILL):
+            return cls(elo=n)
+        return cls(skill=n)
+
+    def __str__(self):
+        if self.skill is not None:
+            return f"skill level {self.skill} of {self.MAX_SKILL}"
+        return f"about {self.elo} Elo"
+
+
 class StockfishEngine:
     """Wrapper around a Stockfish process using the UCI protocol."""
 
     def __init__(self, path: str = None, think_time: float = 1.0,
-                 skill_level: int = 20, threads: int = 1, hash_mb: int = 64):
+                 difficulty: Difficulty = None, threads: int = 1, hash_mb: int = 64):
         self.path = path or shutil.which("stockfish") or "/usr/games/stockfish"
         self.limit = chess.engine.Limit(time=think_time)
-        self._options = {
-            "Skill Level": skill_level,
-            "Threads": threads,
-            "Hash": hash_mb,
-        }
+        self.difficulty = difficulty or Difficulty(skill=Difficulty.MAX_SKILL)
+        self._options = {"Threads": threads, "Hash": hash_mb}
         self._engine = None
 
     def start(self) -> None:
@@ -76,10 +109,42 @@ class StockfishEngine:
                 f"Stockfish not found at '{self.path}'. "
                 "Install it with: sudo apt install stockfish"
             )
+        try:
+            self._configure(self._options)
+            self.set_difficulty(self.difficulty)
+        except Exception:
+            self.stop()  # don't leave Stockfish running if setup fails
+            raise
+
+    def _configure(self, options: dict) -> None:
         # Only set options this Stockfish build supports.
-        supported = {k: v for k, v in self._options.items()
-                     if k in self._engine.options}
-        self._engine.configure(supported)
+        self._engine.configure({k: v for k, v in options.items()
+                                if k in self._engine.options})
+
+    def elo_range(self):
+        """(lowest, highest) Elo this Stockfish can aim for, or None."""
+        opt = self._engine.options.get("UCI_Elo")
+        return (opt.min, opt.max) if opt else None
+
+    def set_difficulty(self, difficulty: Difficulty) -> None:
+        """Apply a Difficulty. Raises ValueError if it's out of range."""
+        if difficulty.skill is not None:
+            if not 0 <= difficulty.skill <= Difficulty.MAX_SKILL:
+                raise ValueError(f"Skill level must be 0-{Difficulty.MAX_SKILL}.")
+            self._configure({"UCI_LimitStrength": False,
+                             "Skill Level": difficulty.skill})
+        else:
+            rng = self.elo_range()
+            if rng is None:
+                raise ValueError("This Stockfish can't aim for an Elo rating; "
+                                 f"use a skill level 0-{Difficulty.MAX_SKILL}.")
+            lo, hi = rng
+            if not lo <= difficulty.elo <= hi:
+                raise ValueError(f"Elo must be {lo}-{hi} for this Stockfish. "
+                                 f"For weaker play, use a skill level 0-{Difficulty.MAX_SKILL}.")
+            self._configure({"Skill Level": Difficulty.MAX_SKILL,
+                             "UCI_LimitStrength": True, "UCI_Elo": difficulty.elo})
+        self.difficulty = difficulty
 
     def best_move(self, board: chess.Board) -> chess.Move:
         if self._engine is None:
@@ -156,12 +221,16 @@ class ConsoleInterface:
         "Commands: board, fen, undo, new, help, quit"
     )
 
-    def __init__(self, game: ChessGame, executor=None):
+    def __init__(self, game: ChessGame, executor=None, ask_difficulty: bool = True):
         self.game = game
         self.executor = executor  # robot_arm.ChessMoveExecutor, or None
+        self.ask_difficulty = ask_difficulty
 
     def run(self) -> None:
         print("Stockfish ready.")
+        if self.ask_difficulty:
+            self._choose_difficulty()
+        print(f"Difficulty: {self.game.engine.difficulty}")
         print(self.HELP)
         self._engine_turn_if_needed()
 
@@ -198,6 +267,26 @@ class ConsoleInterface:
                 self._engine_turn()
 
         print("Goodbye.")
+
+    def _choose_difficulty(self) -> None:
+        engine = self.game.engine
+        rng = engine.elo_range()
+        options = f"a skill level 0-{Difficulty.MAX_SKILL}"
+        if rng:
+            options += f", or an Elo rating {rng[0]}-{rng[1]}"
+        while True:
+            try:
+                text = input(f"Choose difficulty: {options} "
+                             f"[Enter = {Difficulty.MAX_SKILL}]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                text = ""
+            try:
+                engine.set_difficulty(Difficulty.parse(text) if text
+                                      else Difficulty(skill=Difficulty.MAX_SKILL))
+                return
+            except ValueError as err:
+                print(err)
 
     def _engine_turn(self) -> None:
         move, san, before = self.game.engine_move()
@@ -259,8 +348,13 @@ def main() -> int:
     ap.add_argument("--path", help="Path to the stockfish binary")
     ap.add_argument("--time", type=float, default=1.0,
                     help="Seconds Stockfish thinks per move (default 1.0)")
-    ap.add_argument("--skill", type=int, default=20, choices=range(0, 21),
-                    metavar="0-20", help="Stockfish skill level (default 20)")
+    level = ap.add_mutually_exclusive_group()
+    level.add_argument("--skill", type=int, choices=range(0, 21), metavar="0-20",
+                       help="Stockfish skill level, 20 = strongest. If neither "
+                            "--skill nor --elo is given, you're asked at startup.")
+    level.add_argument("--elo", type=int,
+                       help="Make Stockfish play at about this rating "
+                            "(Stockfish 16 allows 1320-3190)")
     ap.add_argument("--threads", type=int, default=1,
                     help="CPU threads for Stockfish (Pi 4/5 can use up to 4)")
     ap.add_argument("--color", choices=["white", "black"], default="white",
@@ -292,13 +386,20 @@ def main() -> int:
             return 1
         arm.home()
 
-    engine = StockfishEngine(args.path, args.time, args.skill, args.threads)
+    if args.skill is not None:
+        difficulty = Difficulty(skill=args.skill)
+    elif args.elo is not None:
+        difficulty = Difficulty(elo=args.elo)
+    else:
+        difficulty = None  # ask at startup
+    engine = StockfishEngine(args.path, args.time, difficulty, args.threads)
     color = chess.WHITE if args.color == "white" else chess.BLACK
 
     try:
         with engine:
-            ConsoleInterface(ChessGame(engine, color), executor).run()
-    except RuntimeError as err:
+            ConsoleInterface(ChessGame(engine, color), executor,
+                             ask_difficulty=difficulty is None).run()
+    except (RuntimeError, ValueError) as err:
         print(err, file=sys.stderr)
         return 1
     finally:

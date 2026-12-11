@@ -326,7 +326,8 @@ Common options:
 | `--arm`           | The arm plays Stockfish's moves. Without it, moves are only printed. |
 | `--sim`           | With `--arm`: print the arm's motions instead of moving it. |
 | `--color white`   | Your colour. Default White, which is what you want: the arm sits behind Black and plays Black. |
-| `--skill 0-20`    | Stockfish strength. Default 20 (strongest). |
+| `--skill 0-20`    | Stockfish strength as a skill level, 20 = strongest. |
+| `--elo 1500`      | Stockfish strength as a rating (1320–3190 on Stockfish 16). |
 | `--time 1.0`      | Seconds Stockfish thinks per move. |
 | `--threads 4`     | CPU cores for Stockfish (a Pi 4 has 4). |
 | `--arm-config F`  | Use a different config file. |
@@ -336,6 +337,37 @@ Example, an easier game:
 ```bash
 python3 stockfish_player.py --arm --skill 8 --time 0.5
 ```
+
+### Difficulty
+
+If you don't give `--skill` or `--elo`, the game asks at startup:
+
+```
+Choose difficulty: a skill level 0-20, or an Elo rating 1320-3190 [Enter = 20]:
+```
+
+Type one number:
+
+- **0–20** is a skill level: 0 is the weakest, 20 full strength.
+- **Anything higher** is an Elo rating: Stockfish aims to play at about
+  that rating, e.g. `1500`.
+- **Just Enter** gives full strength (skill 20).
+
+You can also type `skill 5` or `elo 1500`. The rating range comes from your
+Stockfish version and is shown in the prompt. For play weaker than the lowest
+rating, use a low skill level instead.
+
+Rough guide:
+
+| Player        | Enter |
+|---------------|-------|
+| Beginner      | `0`–`3` |
+| Casual        | `5`, or a rating around `1400` |
+| Club player   | `10`–`15`, or `1600`–`2000` |
+| Full strength | `20` (or just Enter) |
+
+`--time` also changes the strength a little: less thinking time means
+slightly weaker, faster replies.
 
 ### During the game
 
