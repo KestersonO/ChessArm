@@ -290,6 +290,27 @@ tallest standing piece. (You can instead set a fixed `"travel"` height.)
 
 ### 4f. Check and test
 
+**Calibrate the servo offsets and directions (4b) before running any
+command that moves the whole arm** (`home`, `hover`, `touch`, `move`, or a
+game). With the placeholder numbers the arm can drive itself into the board.
+
+Before each first real test, preview the exact servo angles with `--sim`:
+
+```bash
+python3 robot_arm.py --sim hover e4
+```
+
+Each line shows where every servo will go, e.g.
+`move to (131, 10, 86) mm -> servos: base 94.6°, shoulder 95.4°, elbow 111.8°`.
+Check them against what you saw while calibrating: e.g. a shoulder angle that
+you know points the upper arm down at the board means a wrong offset or
+direction.
+
+Servos can't report where they are, so the **first move after starting
+jumps at full speed**. The program shows those angles and waits for Enter.
+Position the arm roughly at home by hand first if you can. After that, every
+servo is limited to `motion.max_speed_deg_s` (30° per second by default).
+
 Check that everything is reachable with these settings (no movement):
 
 ```bash
@@ -419,4 +440,5 @@ the piece before it opens the claw, then tells you which move to finish by hand.
 | Arm lands beside the square | Re-check `near_edge_distance` / `side_offset` (or switch to measured a1/h1/a8 centres) and the base/shoulder offsets. |
 | Piece slips while carried | Raise that piece's `closed_angles` a couple of degrees. |
 | Claw servo gets hot | Lower that piece's `closed_angles` a degree or two. |
-| Arm moves too fast / jerky | Raise `motion.step_delay` or lower `motion.step_mm`. |
+| Arm moves too fast | Lower `motion.max_speed_deg_s` (default 30 degrees per second per servo). |
+| Arm drives itself into the board or its frame | Unplug servo power. The offsets/directions aren't calibrated yet (section 4b). Compare `--sim` angles with what you measured before moving again. |

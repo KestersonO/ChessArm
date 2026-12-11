@@ -45,6 +45,7 @@
   "motion": {
     "step_mm": 5,
     "step_delay": 0.02,
+    "max_speed_deg_s": 30,
     "settle_delay": 0.3,
     "claw_delay": 0.4,
     "claw_close_steps": 10

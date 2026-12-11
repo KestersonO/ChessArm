@@ -422,12 +422,17 @@ class RobotArm:
         self.home_xyz = tuple(config["home"])
         motion = config.get("motion", {})
         self.step_mm = motion.get("step_mm", 5)
-        self.step_delay = 0 if simulate else motion.get("step_delay", 0.02)
+        tick = motion.get("step_delay", 0.02)
+        self.step_delay = 0 if simulate else tick
+        # Largest change any servo may make per step, from the speed limit.
+        self.max_step_deg = motion.get("max_speed_deg_s", 30) * tick
         self.settle_delay = 0 if simulate else motion.get("settle_delay", 0.3)
         self.claw_delay = 0 if simulate else motion.get("claw_delay", 0.4)
         self.claw_steps = motion.get("claw_close_steps", 10)
+        self.simulate = simulate
         self.verbose = verbose or simulate
         self.position = None
+        self.last_angles = None  # servo angles last sent; None = unknown
 
     def _log(self, msg):
         if self.verbose:
@@ -451,13 +456,43 @@ class RobotArm:
 
         # Work out every step before moving, so an impossible move never starts.
         plan = [self.servo_angles(*p) for p in path]
-        self._log(f"move to ({x:.0f}, {y:.0f}, {z:.0f}) mm")
+        final = ", ".join(f"{n} {a:.1f}°" for n, a in plan[-1].items())
+        self._log(f"move to ({x:.0f}, {y:.0f}, {z:.0f}) mm  -> servos: {final}")
+
+        if self.last_angles is None:
+            self._confirm_first_move(plan[-1])
+        else:
+            plan = self._limit_speed(self.last_angles, plan)
+
         for angles in plan:
             for name, angle in angles.items():
                 self.driver.set_angle(name, angle)
             time.sleep(self.step_delay)
         time.sleep(self.settle_delay)
         self.position = target
+        self.last_angles = plan[-1]
+
+    def _limit_speed(self, start: dict, plan: list) -> list:
+        """Split steps so no servo turns more than max_step_deg per step."""
+        out, prev = [], start
+        for angles in plan:
+            biggest = max(abs(angles[n] - prev[n]) for n in angles)
+            parts = max(1, math.ceil(biggest / self.max_step_deg))
+            for i in range(1, parts + 1):
+                out.append({n: prev[n] + (angles[n] - prev[n]) * i / parts for n in angles})
+            prev = angles
+        return out
+
+    def _confirm_first_move(self, angles: dict):
+        """The servos' current positions are unknown, so the first move is a
+        jump at full servo speed. Say where they're going and wait for Enter."""
+        if self.simulate:
+            return
+        print("The arm's position is unknown, so this first move goes straight to:")
+        for name, angle in angles.items():
+            print(f"    {name:9s} {angle:6.1f}°")
+        self.prompt("Keep clear (and have the servo power switch in reach), "
+                    "then press Enter to move...")
 
     def open_claw(self):
         self._log("open claw")
@@ -496,6 +531,7 @@ class RobotArm:
         """Raw servo control, for calibration."""
         self.driver.set_angle(name, angle)
         self.position = None  # position no longer known
+        self.last_angles = None
 
     def shutdown(self):
         try:
