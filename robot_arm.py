@@ -534,7 +534,10 @@ class RobotArm:
         self.position = None     # claw tip (x, y, z) if known
         self.holding = False     # True while the claw is squeezing a piece
         self.claw_open = None    # True / False / None = unknown
-        self.stop_all()
+        # Servos this program has sent pulses to. Until a servo is used it gets
+        # no pulses at all (an FS90R with no pulses stays still), so e.g.
+        # `servo base` can't make an untrimmed elbow creep.
+        self.started = set()
 
     # -- basics ------------------------------------------------------------ #
     def _log(self, msg):
@@ -550,19 +553,27 @@ class RobotArm:
         return (c.get("stop_us", 1500)
                 + c.get("direction", 1) * sign * (c.get("drive_us", 80) if us is None else us))
 
+    def _pulse(self, name: str, us: int):
+        self.started.add(name)
+        self.driver.set_pulse(name, us)
+
     def stop_all(self):
-        """Stop every servo (the claw keeps squeezing if it's holding a piece).
+        """Stop every servo that has been used (the claw keeps squeezing if
+        it's holding a piece).
 
         Continuous servos get their stop pulse; positional servos keep holding
-        the last angle they were given.
+        the last angle they were given. Servos never used get nothing.
         """
         for name, joint in self.joints.items():
+            if name not in self.started:
+                continue
             if joint.kind == "continuous":
                 self.driver.set_pulse(name, joint.stop_us)
             elif joint.angle is not None:
                 self.driver.set_pulse(name, joint.pulse_for(joint.angle))
-        self.driver.set_pulse("claw", self._claw_pulse(+1, self.claw_cfg.get("squeeze_us", 25))
-                              if self.holding else self.claw_cfg.get("stop_us", 1500))
+        if "claw" in self.started:
+            self.driver.set_pulse("claw", self._claw_pulse(+1, self.claw_cfg.get("squeeze_us", 25))
+                                  if self.holding else self.claw_cfg.get("stop_us", 1500))
 
     @property
     def known(self) -> bool:
@@ -578,7 +589,7 @@ class RobotArm:
         """Point a positional servo at `deg` straight away."""
         j = self.joints[name]
         j.angle = deg
-        self.driver.set_pulse(name, j.pulse_for(deg))
+        self._pulse(name, j.pulse_for(deg))
 
     def _drive(self, targets: dict):
         """Move every joint toward its target at once.
@@ -607,7 +618,7 @@ class RobotArm:
         t = 0.0
         try:
             for name in runs:
-                self.driver.set_pulse(name, self.joints[name].run_pulse(runs[name][1]))
+                self._pulse(name, self.joints[name].run_pulse(runs[name][1]))
             while True:
                 for name, (a0, a1, seconds) in glides.items():
                     self._set_positional(name, a1 if t >= seconds else a0 + (a1 - a0) * t / seconds)
@@ -615,7 +626,7 @@ class RobotArm:
                     seconds, sign = runs[name]
                     if t >= seconds - 1e-9:
                         j = self.joints[name]
-                        self.driver.set_pulse(name, j.stop_us)
+                        self._pulse(name, j.stop_us)
                         j.angle += sign * seconds * j.speed[sign]
                         running.discard(name)
                 if t >= total - 1e-9:
@@ -632,7 +643,7 @@ class RobotArm:
                     t = max(nxt, time.monotonic() - start)
         finally:
             for name in running:  # interrupted: stopped early, position unknown
-                self.driver.set_pulse(name, self.joints[name].stop_us)
+                self._pulse(name, self.joints[name].stop_us)
                 self.joints[name].angle = None
 
     def move_to(self, x, y, z) -> None:
@@ -664,9 +675,9 @@ class RobotArm:
         max_speed_deg_s, stopping at its limits.
         """
         if name == "claw":
-            self.driver.set_pulse("claw", self._claw_pulse(sign))
+            self._pulse("claw", self._claw_pulse(sign))
             self._sleep(seconds)
-            self.driver.set_pulse("claw", self.claw_cfg.get("stop_us", 1500))
+            self._pulse("claw", self.claw_cfg.get("stop_us", 1500))
             self.claw_open, self.holding = None, False
             return
         j = self.joints[name]
@@ -679,11 +690,11 @@ class RobotArm:
                 print(f"{name} is at its limit ({j.angle:.0f}°).")
             self._drive({name: target})
             return
-        self.driver.set_pulse(name, j.run_pulse(sign))
+        self._pulse(name, j.run_pulse(sign))
         try:
             self._sleep(seconds)
         finally:
-            self.driver.set_pulse(name, j.stop_us)
+            self._pulse(name, j.stop_us)
         if j.angle is not None:
             j.angle += sign * seconds * j.speed[sign]
 
@@ -763,9 +774,9 @@ class RobotArm:
             self.holding = False
             return
         self._log("open claw")
-        self.driver.set_pulse("claw", self._claw_pulse(-1))
+        self._pulse("claw", self._claw_pulse(-1))
         self._sleep(self.claw_cfg.get("open_s", 0.5))
-        self.driver.set_pulse("claw", self.claw_cfg.get("stop_us", 1500))
+        self._pulse("claw", self.claw_cfg.get("stop_us", 1500))
         self.claw_open, self.holding = True, False
 
     def close_claw(self, piece_type: int = None):
@@ -779,9 +790,9 @@ class RobotArm:
         c = self.claw_cfg
         seconds = c.get("close_s_by_piece", {}).get(name, c.get("close_s", 0.5))
         self._log(f"close claw for {seconds} s and hold" + (f" ({name})" if name else ""))
-        self.driver.set_pulse("claw", self._claw_pulse(+1))
+        self._pulse("claw", self._claw_pulse(+1))
         self._sleep(seconds)
-        self.driver.set_pulse("claw", self._claw_pulse(+1, c.get("squeeze_us", 25)))
+        self._pulse("claw", self._claw_pulse(+1, c.get("squeeze_us", 25)))
         self.claw_open, self.holding = False, True
         self._sleep(0.2)
 
@@ -982,7 +993,7 @@ def cmd_trim(arm: RobotArm, name: str, config_path: str):
     print("Type + or - to change the pulse by 2 µs, ++ or -- for 10 µs, Enter when it's still.")
     steps = {"+": 2, "-": -2, "++": 10, "--": -10}
     while True:
-        arm.driver.set_pulse(name, us)
+        arm._pulse(name, us)
         text = input(f"  {name}: {us} µs > ").strip()
         if not text:
             break
@@ -1005,7 +1016,7 @@ def cmd_servo(arm: RobotArm, name: str, angle: float, config_path: str):
     print("the arm points straight across the board toward White.")
     print("Type another angle (e.g. 95, or +2 / -2 to adjust), Enter when it's right.")
     while True:
-        arm.driver.set_pulse(name, servo_pulse(angle, j.min_pulse_us, j.max_pulse_us))
+        arm._pulse(name, servo_pulse(angle, j.min_pulse_us, j.max_pulse_us))
         text = input(f"  {name} at servo angle {angle:g}° > ").strip()
         if not text:
             break
@@ -1022,10 +1033,10 @@ def cmd_servo(arm: RobotArm, name: str, angle: float, config_path: str):
     results = {"offset": angle}
     test = angle + 20 if angle <= 160 else angle - 20
     input(f"Now it will turn to servo angle {test:g}°. Press Enter...")
-    arm.driver.set_pulse(name, servo_pulse(test, j.min_pulse_us, j.max_pulse_us))
+    arm._pulse(name, servo_pulse(test, j.min_pulse_us, j.max_pulse_us))
     turned_left = _ask_yes(f"Did it turn LEFT (seen from behind the arm)?")
     results["direction"] = 1 if turned_left == (test > angle) else -1
-    arm.driver.set_pulse(name, servo_pulse(angle, j.min_pulse_us, j.max_pulse_us))
+    arm._pulse(name, servo_pulse(angle, j.min_pulse_us, j.max_pulse_us))
     print(f"\n{name}: " + ", ".join(f'"{k}": {v:g}' for k, v in results.items()))
     if _ask_yes("Save these to arm_config.json?"):
         save_setting(config_path, name, results)
@@ -1159,7 +1170,7 @@ examples:
             name, us = servo_arg(), int(a.args[1]) if len(a.args) > 1 else None
             if us is None or not 500 <= us <= 2500:
                 raise ValueError("Give a pulse from 500 to 2500 µs, e.g. pulse elbow 1500")
-            arm.driver.set_pulse(name, us)
+            arm._pulse(name, us)
             input(f"{name} getting {us} µs pulses. Press Enter to stop...")
             arm.stop_all()
             arm.driver.release()
