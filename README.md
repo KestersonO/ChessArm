@@ -3,6 +3,15 @@
 You play chess against Stockfish. You move your own pieces by hand and type
 your move; Stockfish picks its reply and the robot arm plays it on the board.
 
+The arm uses four **FS90R continuous-rotation servos** (base, shoulder,
+forearm, claw). These servos turn at a speed rather than to an angle, and
+nothing reports where the arm is, so the program **positions the arm by
+timing**: it knows how fast each joint turns (you measure that once) and runs
+each servo for just long enough. That makes it approximate: expect it to be
+off by a few degrees now and then, and to drift over a game. You line the arm
+up in a known pose when you start, and can line it up again mid-game with
+`sync`.
+
 ---
 
 ## 1. Files
@@ -166,11 +175,16 @@ program where it is with `--path`, e.g.
   servos that hold still under load: the shoulder (holding the arm up) and
   the claw (squeezing a piece). Any other pin works for the base and forearm;
   change `"pin"` in `arm_config.json` if you use different ones.
+- The FS90R has three wires: signal (yellow/orange), power (red), ground
+  (brown/black).
 - Servo **power** (red/black) goes to a **separate 5–6 V supply** that can give
   a few amps, **not** the Pi's 5 V pin. The servos will brown out or reset
   the Pi otherwise.
 - **Connect the servo supply's ground to a Pi ground pin** (e.g. physical pin 6).
   Without a shared ground the servos won't respond properly.
+- Keep the supply voltage the same every time you play: the servos' speed
+  changes with voltage, and the arm's positioning depends on that speed.
+- Have the servo power switch (or plug) within reach while testing.
 
 ---
 
@@ -205,91 +219,105 @@ nothing), e.g. `python3 robot_arm.py --sim hover e4`.
 Leave `"elbow_mode": "absolute"` and `"claw_mount": "rigid"` as they are; they
 match this arm (forearm servo at the base, claw tilts with the forearm).
 
-### 4b. Servo offsets (`"servos"`)
+### 4b. How the arm knows where it is
 
-**Easiest way: centre the servos, then attach the parts.** Take the arm parts
-(horns/linkages) off the base, shoulder and forearm servos, then run:
+Each joint's angle is tracked as an estimate. It starts from the
+**reference pose**, which you line the arm up in by eye:
 
-```bash
-python3 robot_arm.py center
-```
+| Joint    | Reference pose                                              |
+|----------|-------------------------------------------------------------|
+| base     | pointing straight across the board toward White (between the d and e files) |
+| shoulder | upper arm (mid arm) **straight up**                         |
+| forearm  | **level** with the board                                    |
+| claw     | open                                                        |
 
-After you press Enter, it sets every servo to 90° and holds them there. While
-they hold, attach each part in this position, without forcing the shaft round:
+The first time the arm needs to move after starting, the program asks you to
+line it up. You do that by **jogging**: typing short nudges.
 
-| Servo    | Attach so that…                                                     | Offset |
-|----------|---------------------------------------------------------------------|--------|
-| base     | the arm points straight across the board toward White (between the d and e files) | 90 |
-| shoulder | the upper arm (mid arm) points **straight up**                      | 0      |
-| elbow    | the forearm is **level** with the board                             | 90     |
-| claw     | the jaws are about half open                                        | –      |
+| Type      | Does |
+|-----------|------|
+| `b+` `b-` | Base: + turns left (seen from behind the arm), − right |
+| `s+` `s-` | Shoulder: + leans the upper arm back, − forward |
+| `e+` `e-` | Forearm: + tips it up, − down |
+| `c+` `c-` | Claw: + closes, − opens |
+| `s+0.5`   | Add a number for a longer nudge, in seconds (default 0.1) |
+| Enter     | Done: the arm is in the reference pose |
 
-`arm_config.json` already has these offsets. Press Enter again to release
-the servos when you're done. To redo only some, name them:
-`python3 robot_arm.py center shoulder elbow`.
-
-The gear teeth on a servo shaft (often 25, about 14° apart) mean a part may
-sit a few degrees off. Pick the closest tooth, then fine-tune: nudge the
-servo with e.g. `python3 robot_arm.py servo shoulder 93` until the part is
-exactly in position. The offset is then that angle for the base and elbow,
-or that angle minus 90 for the shoulder (e.g. 93 → offset 3).
-
-Then check each servo's `direction` (table below): try an angle a little
-above 90 and see which way the part moves.
-
-The shoulder is mounted pointing straight up, not level, because reaching
-the whole board needs the upper arm to swing from about 29° to 149° above
-level. That only fits a servo's 0–180° range if straight up is at 90°.
-
-**Or find the offsets with the parts already attached:**
-
-Set a servo to a raw angle with:
+To practise jogging without starting anything else:
 
 ```bash
-python3 robot_arm.py servo shoulder 90
+python3 robot_arm.py jog
 ```
 
-It holds that angle until you press Enter. Use this to find:
+Don't turn the joints by hand: the gears can be damaged.
 
-| Servo      | `offset` = the servo angle where…                         | `direction` |
-|------------|-----------------------------------------------------------|-------------|
-| `base`     | the arm points straight at the board (along +x)            | `1` if bigger angles turn it left, else `-1` |
-| `shoulder` | the upper arm is horizontal                                | `1` if bigger angles raise it, else `-1` |
-| `elbow`    | the forearm is horizontal                                  | `1` if bigger angles raise it, else `-1` |
+### 4c. Calibrate the servos (`"servos"`)
 
-`min_angle` / `max_angle` stop a servo from being driven into the arm's own
-frame. Narrow them if a joint hits something.
+Do these in order. Each one asks before saving its result to
+`arm_config.json`.
 
-If a servo doesn't reach a full 0–180°, or buzzes at the ends, adjust its
-`min_pulse_us` / `max_pulse_us` (typical 500–2500).
-
-### 4c. Claw (constant grip)
+**1. Stop points: stop each servo creeping.** An FS90R stands still at a pulse
+of about 1500 µs, but every servo's exact point is slightly different. If it's
+off, the joint slowly creeps. For each servo:
 
 ```bash
-python3 robot_arm.py claw open
+python3 robot_arm.py trim base
 ```
 
-Adjust `open_angle` until the claw opens wide enough to go round any piece.
+Type `+` or `-` (2 µs steps, or `++` / `--` for 10 µs) until the servo stops
+completely, then press Enter. Repeat with `shoulder`, `elbow` and `claw`.
+This fixes a servo that "keeps spinning forever" when it should be still.
 
-Then, for each piece type, put the piece in the jaws and raise the angle
-until the jaws just touch it:
+**2. Directions and speeds.** For each joint:
 
 ```bash
-python3 robot_arm.py servo claw 105
+python3 robot_arm.py speed base
 ```
 
-Set that piece's entry in `closed_angles` **3–5° past** the touching angle.
-The servo then keeps pressing on the piece for the whole carry. Too far and
-the servo runs hot; too little and the piece can slip. (If closing means a
-*smaller* angle on your claw, go 3–5° below instead.)
+It first nudges the joint and asks whether it went the + way (see the table
+in 4b); if not, it reverses that servo's `direction`. Then it runs the joint
+for 0.5 s each way, and after each run you enter how many degrees it moved.
+A printed protractor, or pencil marks on the base and frame, help. Repeat for
+`shoulder` and `elbow`.
 
-Test a grip (the claw closes and keeps squeezing until you press Enter):
+- Start each with the arm somewhere the joint can move freely both ways.
+- For a more accurate result, run it for longer, e.g. `speed base 1.5`, as
+  long as the joint has room.
+- The shoulder and forearm are slower lifting than lowering (the arm's
+  weight), which is why each way is measured separately.
+- `drive_us` sets how fast the joints move (how far from the stop pulse it
+  drives them; default 80). Smaller is slower and usually more consistent. If
+  you change it, run `speed` again.
+
+**3. Limits.** `min_angle` / `max_angle` are the joint angles (as in the
+`--sim` output) the program will never drive a joint past. Narrow them if a
+joint can hit something within its range.
+
+### 4d. Claw (constant grip)
+
+The claw closes by running for a set time, then keeps a gentle squeeze for as
+long as it holds the piece.
+
+| Setting            | Meaning |
+|--------------------|---------|
+| `open_s`           | Seconds to run the claw open, from closed on a piece. |
+| `close_s`          | Seconds to run it closed, from open, so the jaws reach the piece and press on it. |
+| `close_s_by_piece` | Optional different `close_s` per piece, e.g. `{"pawn": 0.55, "king": 0.4}`. |
+| `squeeze_us`       | How hard it keeps squeezing while holding (pulse past `stop_us`). Default 25. |
+
+To test, put a piece between the jaws and run:
 
 ```bash
 python3 robot_arm.py claw close king
 ```
 
-### 4d. Board position (`"board"` and `"heights"`)
+It closes and keeps squeezing until you press Enter (it then asks you to hold
+the piece before it opens). If the jaws don't reach the piece, raise `close_s`
+(or that piece's entry); if the servo strains for a long time first, lower it.
+If the piece slips while carried, raise `squeeze_us` a little; if the claw
+servo gets warm, lower it.
+
+### 4e. Board position (`"board"` and `"heights"`)
 
 The simple way (the default) only needs a few numbers:
 
@@ -317,43 +345,32 @@ height of the piece it carries`. A carried piece hangs below the tip by its
 grab height, so this keeps its base `clearance` mm above the top of the
 tallest standing piece. (You can instead set a fixed `"travel"` height.)
 
-### 4e. Captured pieces (`"graveyard"`) and `"home"`
+### 4f. Captured pieces (`"graveyard"`) and `"home"`
 
 - `graveyard.first`: `[x, y]` of the first spot beside the board for captured
   pieces. Further spots go `col_step` apart, `columns` per row, rows
   `row_step` apart, up to `slots` spots in total.
 - `home`: `[x, y, z]` where the arm rests between moves, out of your way.
 
-### 4f. Check and test
+### 4g. Check and test
 
-**Calibrate the servo offsets and directions (4b) before running any
-command that moves the whole arm** (`home`, `hover`, `touch`, `move`, or a
-game). With the placeholder numbers the arm can drive itself into the board.
+**Run `trim` and `speed` (4c) before moving the whole arm.** With the
+placeholder speeds, the arm will go to the wrong places.
 
-Before each first real test, preview the exact servo angles with `--sim`:
-
-```bash
-python3 robot_arm.py --sim hover e4
-```
-
-Each line shows where every servo will go, e.g.
-`move to (131, 10, 86) mm -> servos: base 94.6°, shoulder 95.4°, elbow 111.8°`.
-Check them against what you saw while calibrating: e.g. a shoulder angle that
-you know points the upper arm down at the board means a wrong offset or
-direction.
-
-Servos can't report where they are, so the **first move after starting
-jumps at full speed**. The program shows those angles and waits for Enter.
-Position the arm roughly at home by hand first if you can. After that, every
-servo is limited to `motion.max_speed_deg_s` (30° per second by default).
-
-Check that everything is reachable with these settings (no movement):
+Check that everything is reachable (nothing moves):
 
 ```bash
 python3 robot_arm.py --sim check
 ```
 
-Then on the real arm, one step at a time:
+Preview a move: each line shows the joint angles it will go to:
+
+```bash
+python3 robot_arm.py --sim hover e4
+```
+
+Then on the real arm, one step at a time. Each asks you to line the arm up
+in the reference pose first:
 
 ```bash
 python3 robot_arm.py home
@@ -362,16 +379,24 @@ python3 robot_arm.py home
 python3 robot_arm.py hover e4
 ```
 ```bash
-python3 robot_arm.py touch e4
+python3 robot_arm.py touch e8 king
 ```
 ```bash
-python3 robot_arm.py move e2 e4
+python3 robot_arm.py move e7 e5
 ```
 
 `hover` should sit right above the centre of e4; `touch` should put the claw
-at pawn-gripping height there. Add a piece name to check its grab height,
-e.g. `python3 robot_arm.py touch e8 king`. If it's off, re-check the board positions and
-servo offsets.
+at the king's grab height on e8. If it lands off:
+
+- **Always too far one way** (e.g. always left): that joint's speed is off.
+  Run `speed` again for it, over a longer time.
+- **Different each time**: check the servo power supply is steady, and try a
+  smaller `drive_us` (then redo `speed`).
+- **Off by the same distance everywhere**: re-check the board position
+  (`near_edge_distance`, `side_offset`).
+
+If anything goes wrong, press **Ctrl+C**: every servo stops, and the program
+asks you to line the arm up again next time.
 
 ---
 
@@ -446,6 +471,7 @@ Commands you can type instead of a move:
 | `fen`   | Show the position as a FEN string. |
 | `undo`  | Take back the last turn (put the pieces back by hand). |
 | `new`   | New game (set the pieces up by hand, then press Enter). |
+| `sync`  | Line the arm up again if it has drifted: it goes to where it thinks the reference pose is, you correct it by jogging, and press Enter. |
 | `help`  | List commands. |
 | `quit`  | Exit; the arm goes home and the servos are released. |
 
@@ -458,6 +484,9 @@ What the arm does for special moves:
 
 If the arm hits a problem mid-move while holding a piece, it asks you to hold
 the piece before it opens the claw, then tells you which move to finish by hand.
+
+The arm's positioning drifts a little with every move. If it starts landing
+off-centre, type `sync`. Doing it every few moves keeps it accurate.
 
 ---
 
@@ -472,9 +501,11 @@ the piece before it opens the claw, then tells you which move to finish by hand.
 | `Stockfish not found` | `sudo apt install stockfish` |
 | `No module named 'chess'` | Run the scripts from inside the `chess-arm` folder with its `chess/` folder next to them. |
 | Servos twitch or the Pi resets | Use a separate servo supply and share its ground with the Pi. |
-| `check` reports a square unreachable | The arm can reach every square, so a number is off. **"out of reach":** an arm length or a board position. **"servo would need X°":** that servo's `offset`/`direction`/`min_angle`/`max_angle`. **"elbow would bend to X°":** widen or delete `elbow_bend_limits`. |
-| Arm lands beside the square | Re-check `near_edge_distance` / `side_offset` (or switch to measured a1/h1/a8 centres) and the base/shoulder offsets. |
-| Piece slips while carried | Raise that piece's `closed_angles` a couple of degrees. |
-| Claw servo gets hot | Lower that piece's `closed_angles` a degree or two. |
-| Arm moves too fast | Lower `motion.max_speed_deg_s` (default 30 degrees per second per servo). |
-| Arm drives itself into the board or its frame | Unplug servo power. The offsets/directions aren't calibrated yet (section 4b). Compare `--sim` angles with what you measured before moving again. |
+| `check` reports a square unreachable | The arm can reach every square, so a number is off. **"out of reach":** an arm length or a board position. **"X would need Y°":** that joint's `min_angle`/`max_angle`. **"elbow would bend to X°":** widen or delete `elbow_bend_limits`. |
+| A servo keeps turning when it should be still | Its `stop_us` is off: run `trim` for it (4c). |
+| A joint moves the wrong way | Run `speed` for it: it checks and fixes the direction. |
+| Arm lands beside the square | See the list at the end of 4g. Type `sync` during a game to line it up again. |
+| Piece slips while carried | Raise `squeeze_us`, or that piece's `close_s_by_piece`. |
+| Claw servo gets hot | Lower `squeeze_us`. |
+| Arm moves too fast | Lower `drive_us` for that servo, then run `speed` again. |
+| Arm drives itself into the board or its frame | Press Ctrl+C or switch the servo power off. Run `trim` and `speed` for every joint before moving it again. |

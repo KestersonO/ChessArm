@@ -2,45 +2,38 @@
 """
 Robot-arm control for the Stockfish chess player.
 
-Drives hobby servos straight from the Raspberry Pi's GPIO pins, so that a
-4-servo arm (base, shoulder, elbow, claw) can carry out a chess move: plain
-moves, captures, en passant, castling and promotion. No daemon is needed.
+Drives four FS90R continuous-rotation servos (base, shoulder, forearm, claw)
+straight from the Raspberry Pi's GPIO pins, so the arm can carry out a chess
+move: plain moves, captures, en passant, castling and promotion.
+
+Continuous-rotation servos can't be told an angle: the pulse sets a SPEED
+(stop_us = stop, above or below it = turn one way or the other). And without
+sensors nothing reports where a joint is. So the arm is positioned by timing:
+each joint's speed is measured once (the `speed` command), a move runs each
+servo for |angle change| / speed seconds, and the code keeps a running
+estimate of every joint's angle. Each session starts by lining the arm up in a
+known "reference pose"; during a game, `sync` re-lines it up if it drifts.
 
 Servo pulses (Pi 4):
-  * GPIO 18 and 19 use the Pi's two hardware PWM channels: rock-steady pulses.
-    Put the servos that hold still under load here (claw and shoulder).
-    Enable them once by adding this line to /boot/firmware/config.txt
-    (/boot/config.txt on older Raspberry Pi OS) and rebooting:
-        dtoverlay=pwm-2chan
-  * Any other pin uses lgpio's software-timed pulses (python3-lgpio, included
-    with current Raspberry Pi OS). These can make a servo fidget slightly.
+  * GPIO 18 and 19 use the Pi's two hardware PWM channels (steady pulses).
+    Enable them once with `dtoverlay=pwm-2chan` in /boot/firmware/config.txt
+    (/boot/config.txt on older Raspberry Pi OS), then reboot.
+  * Any other pin uses lgpio's software-timed pulses (python3-lgpio).
 
-While the claw carries a piece it keeps squeezing: its servo is held at a
-"closed" angle a few degrees past where the jaws touch the piece, and the
-pulse keeps being sent until the claw is opened again.
-
-All arm-specific numbers live in arm_config.json. Distances are millimetres in
-the arm's frame: origin on the table directly under the base axis, +x straight
-forward from the arm, +y to the arm's left, +z up.
+Joint angles (degrees), as used everywhere in the code and config:
+    base      0 = pointing straight across the board, + = turning left
+    shoulder  angle of the upper arm above level: 90 = straight up,
+              more = leaning back
+    elbow     elbow_mode "absolute": forearm angle from level, + = tipped up
+              (elbow_mode "relative": 0 = in line with the upper arm)
 
 Calibration / test commands (add --sim to try them with no hardware):
-    python3 robot_arm.py check              # is every square reachable?
-    python3 robot_arm.py servo base 90      # set one servo to a raw angle
-    python3 robot_arm.py home               # go to the home position
-    python3 robot_arm.py hover e4 [king]    # hover over a square (at the travel height for that piece)
-    python3 robot_arm.py touch e4 [king]    # lower to that piece's grab height (default pawn)
-    python3 robot_arm.py claw open|close
-    python3 robot_arm.py move e2 e4         # pick a piece up and put it down
-
-Each servo's config has offset and direction: the servo angle is
-offset + direction * joint_angle, where joint angles are:
-    base      0 = pointing along +x (straight at the board), + = turning left
-    shoulder  0 = upper arm horizontal, + = raising
-    elbow     elbow_mode "relative": 0 = forearm in line with upper arm,
-                  - = bending down (elbow servo sits at the elbow joint)
-              elbow_mode "absolute": forearm angle from horizontal, + = up
-                  (elbow servo sits at the base and drives the forearm by a rod)
-    wrist     optional; 0 = claw in line with forearm, - = tilting down
+    python3 robot_arm.py check            # is every square reachable?
+    python3 robot_arm.py trim elbow       # find a servo's exact stop pulse
+    python3 robot_arm.py speed shoulder   # measure a joint's speed
+    python3 robot_arm.py jog              # nudge joints by hand
+    python3 robot_arm.py home | hover e4 | touch e8 king | claw open|close
+    python3 robot_arm.py move e7 e5
 
 How the claw hangs off the forearm (geometry.claw_mount):
     "level"  the claw keeps the same angle to the table however the arm moves
@@ -49,19 +42,21 @@ How the claw hangs off the forearm (geometry.claw_mount):
     "rigid"  the claw is fixed to the forearm and tilts with it. Measure from
              the elbow pivot along the forearm's centre line: tool_length is how
              far past the forearm's length the claw tip reaches along that line,
-             and tool_drop is how far the tip sits below that line (0 if the
-             claw points straight out along the forearm).
+             and tool_drop is how far the tip sits below that line.
+    "wrist"  a wrist servo keeps the claw pointing straight down.
 
 Optional geometry.elbow_bend_limits = [min, max] limits the angle between the
 upper arm and forearm (180 = straight), for arms whose rods or brackets
 collide when folded too far or opened too wide.
-    "wrist"  a wrist servo keeps the claw pointing straight down.
 """
 
 import argparse
+import atexit
 import json
 import math
 import os
+import re
+import signal
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -86,21 +81,24 @@ class UnreachableError(ArmError):
 # --------------------------------------------------------------------------- #
 class ServoDriver(ABC):
     @abstractmethod
-    def set_angle(self, name: str, angle: float) -> None:
-        """Set servo `name` to `angle` degrees (0-180)."""
+    def set_pulse(self, name: str, us: int) -> None:
+        """Send servo `name` pulses `us` microseconds wide (500-2500)."""
 
     def release(self) -> None:
-        """Stop sending pulses so the servos go limp and stop jittering."""
+        """Stop sending pulses (an FS90R stops turning with no pulses)."""
 
 
 class SimulatedDriver(ServoDriver):
-    """Stands in for real servos: remembers the angles and prints nothing."""
+    """Stands in for real servos: remembers the pulses and prints nothing."""
 
     def __init__(self, servos_cfg: dict):
-        self.angles = {name: None for name in servos_cfg}
+        self.pulses = {name: None for name in servos_cfg}
 
-    def set_angle(self, name, angle):
-        self.angles[name] = angle
+    def set_pulse(self, name, us):
+        self.pulses[name] = us
+
+    def release(self):
+        self.pulses = {name: None for name in self.pulses}
 
 
 class HardwarePwmChannel:
@@ -159,16 +157,16 @@ class GpioDriver(ServoDriver):
     PWM_SYSFS = "/sys/class/pwm"
 
     def __init__(self, servos_cfg: dict):
-        self._servos = {}       # name -> (pin, min_us, max_us)
+        self._servos = {}       # name -> pin
         self._hw = {}           # name -> HardwarePwmChannel
         self._last_us = {}      # name -> last pulse width sent
         self._lgpio = self._chip = None
+        self._released = False
         chip_dir = self._find_pwm_chip()
 
         for name, cfg in servos_cfg.items():
             pin = cfg["pin"]
-            self._servos[name] = (pin, cfg.get("min_pulse_us", 500),
-                                  cfg.get("max_pulse_us", 2500))
+            self._servos[name] = pin
             if pin in self.HW_PWM_CHANNELS and chip_dir:
                 self._hw[name] = HardwarePwmChannel(chip_dir, self.HW_PWM_CHANNELS[pin])
             else:
@@ -208,23 +206,24 @@ class GpioDriver(ServoDriver):
         except lgpio.error as err:
             raise ArmError(f"Cannot open the GPIO chip: {err}")
 
-    def set_angle(self, name, angle):
-        pin, lo, hi = self._servos[name]
-        us = int(round(lo + (hi - lo) * angle / 180))
-        us = max(500, min(2500, us))
+    def set_pulse(self, name, us):
+        if self._released:
+            return  # pins already let go: no pulses means the servos are stopped
+        us = max(500, min(2500, int(round(us))))
         if self._last_us.get(name) == us:
             return  # unchanged: the pulse is still being sent
         self._last_us[name] = us
         if name in self._hw:
             self._hw[name].set_pulse_us(us)
         else:
-            self._lgpio.tx_servo(self._chip, pin, us)
+            self._lgpio.tx_servo(self._chip, self._servos[name], us)
 
     def release(self):
+        self._released = True
         for channel in self._hw.values():
             channel.stop()
         if self._lgpio is not None:
-            for name, (pin, _, _) in self._servos.items():
+            for name, pin in self._servos.items():
                 if name not in self._hw:
                     try:
                         self._lgpio.tx_servo(self._chip, pin, 0)  # 0 = stop pulses
@@ -243,22 +242,39 @@ DRIVERS = {"gpio": GpioDriver, "sim": SimulatedDriver}
 # Geometry
 # --------------------------------------------------------------------------- #
 class Joint:
-    """Maps a joint angle (degrees) to the servo angle that produces it."""
+    """A joint turned by a continuous-rotation servo and positioned by timing.
+
+    Config (all angles are joint angles in degrees):
+        stop_us          pulse at which the servo stands still (see `trim`)
+        drive_us         how far from stop_us to pulse while moving; bigger =
+                         faster. Re-measure the speeds after changing it.
+        direction        1 if a pulse above stop_us turns the joint the +
+                         way, -1 if it turns it the - way
+        deg_per_s_plus   measured speed in the + direction (see `speed`)
+        deg_per_s_minus  measured speed in the - direction
+        min_angle / max_angle   the joint is never driven outside these
+    """
 
     def __init__(self, name: str, cfg: dict):
         self.name = name
-        self.offset = cfg.get("offset", 90)
+        self.stop_us = cfg.get("stop_us", 1500)
+        self.drive_us = cfg.get("drive_us", 80)
         self.direction = cfg.get("direction", 1)
-        self.min_angle = cfg.get("min_angle", 0)
+        self.speed = {+1: cfg.get("deg_per_s_plus", 60),
+                      -1: cfg.get("deg_per_s_minus", 60)}
+        self.min_angle = cfg.get("min_angle", -180)
         self.max_angle = cfg.get("max_angle", 180)
+        self.angle = None  # current estimate; None = unknown
 
-    def servo_angle(self, joint_deg: float) -> float:
-        angle = self.offset + self.direction * joint_deg
-        if not self.min_angle - 1e-6 <= angle <= self.max_angle + 1e-6:
-            raise UnreachableError(
-                f"{self.name} servo would need {angle:.1f}°, "
-                f"allowed {self.min_angle}-{self.max_angle}°")
-        return angle
+    def check(self, deg: float) -> float:
+        if not self.min_angle - 1e-6 <= deg <= self.max_angle + 1e-6:
+            raise UnreachableError(f"{self.name} would need {deg:.1f}°, "
+                                   f"allowed {self.min_angle} to {self.max_angle}°")
+        return deg
+
+    def run_pulse(self, sign: int) -> int:
+        """Pulse that turns the joint the + (sign=1) or - (sign=-1) way."""
+        return self.stop_us + self.direction * sign * self.drive_us
 
 
 class ArmKinematics:
@@ -407,8 +423,22 @@ class Graveyard:
 # --------------------------------------------------------------------------- #
 # The arm
 # --------------------------------------------------------------------------- #
+JOG_KEYS = {"b": "base", "s": "shoulder", "e": "elbow", "c": "claw"}
+JOG_HELP = """Nudge a joint: a letter, + or -, and optionally how many seconds.
+    b = base (+ turns left)       s = shoulder (+ leans back)
+    e = forearm (+ tips up)       c = claw (+ closes)
+  e.g.  s+   e-   b+0.5   c-
+Press Enter on an empty line when you're done."""
+
+REFERENCE_HELP = """Line the arm up in its reference pose:
+    base      pointing straight across the board toward White
+    shoulder  upper arm (mid arm) straight up
+    forearm   level with the board
+    claw      open"""
+
+
 class RobotArm:
-    """Moves the claw tip in straight lines and opens/closes the claw."""
+    """Moves the claw tip by timing continuous-rotation servos."""
 
     def __init__(self, config: dict, driver: ServoDriver, simulate: bool = False,
                  verbose: bool = False, prompt=input):
@@ -417,106 +447,201 @@ class RobotArm:
         self.kinematics = ArmKinematics(config["geometry"])
         self.joints = {n: Joint(n, servos[n]) for n in JOINTS if n in servos}
         self.claw_cfg = servos["claw"]
-        self.holding = False  # True while the claw is squeezing a piece
-        self.prompt = prompt
+        self.reference = config.get("reference", {"base": 0, "shoulder": 90, "elbow": 0})
         self.home_xyz = tuple(config["home"])
         motion = config.get("motion", {})
-        self.step_mm = motion.get("step_mm", 5)
-        tick = motion.get("step_delay", 0.02)
-        self.step_delay = 0 if simulate else tick
-        # Largest change any servo may make per step, from the speed limit.
-        self.max_step_deg = motion.get("max_speed_deg_s", 30) * tick
-        self.settle_delay = 0 if simulate else motion.get("settle_delay", 0.3)
-        self.claw_delay = 0 if simulate else motion.get("claw_delay", 0.4)
-        self.claw_steps = motion.get("claw_close_steps", 10)
+        self.segment_mm = motion.get("segment_mm", 15)
+        self.settle_s = motion.get("settle_s", 0.15)
+        self.jog_s = motion.get("jog_s", 0.1)
+        self.min_run_s = motion.get("min_run_s", 0.02)
         self.simulate = simulate
         self.verbose = verbose or simulate
-        self.position = None
-        self.last_angles = None  # servo angles last sent; None = unknown
+        self.prompt = prompt
+        self.position = None     # claw tip (x, y, z) if known
+        self.holding = False     # True while the claw is squeezing a piece
+        self.claw_open = None    # True / False / None = unknown
+        self.stop_all()
 
+    # -- basics ------------------------------------------------------------ #
     def _log(self, msg):
         if self.verbose:
             print(f"  [arm] {msg}")
 
-    def servo_angles(self, x, y, z) -> dict:
-        """Servo angles for a point; raises UnreachableError if impossible."""
-        joint_deg = self.kinematics.solve(x, y, z)
-        return {n: j.servo_angle(joint_deg[n]) for n, j in self.joints.items()}
+    def _sleep(self, seconds):
+        if not self.simulate and seconds > 0:
+            time.sleep(seconds)
+
+    def _claw_pulse(self, sign: int, us: int = None) -> int:
+        c = self.claw_cfg
+        return (c.get("stop_us", 1500)
+                + c.get("direction", 1) * sign * (c.get("drive_us", 80) if us is None else us))
+
+    def stop_all(self):
+        """Stop every servo (the claw keeps squeezing if it's holding a piece)."""
+        for name, joint in self.joints.items():
+            self.driver.set_pulse(name, joint.stop_us)
+        self.driver.set_pulse("claw", self._claw_pulse(+1, self.claw_cfg.get("squeeze_us", 25))
+                              if self.holding else self.claw_cfg.get("stop_us", 1500))
+
+    @property
+    def known(self) -> bool:
+        return all(j.angle is not None for j in self.joints.values())
+
+    def joint_angles(self, x, y, z) -> dict:
+        """Joint angles for a claw-tip point; raises UnreachableError if impossible."""
+        deg = self.kinematics.solve(x, y, z)
+        return {n: j.check(deg[n]) for n, j in self.joints.items()}
+
+    # -- driving ----------------------------------------------------------- #
+    def _drive(self, targets: dict):
+        """Run every joint toward its target at once, each for its own time."""
+        runs = []
+        for name, target in targets.items():
+            j = self.joints[name]
+            delta = target - j.angle
+            sign = 1 if delta > 0 else -1
+            seconds = abs(delta) / j.speed[sign]
+            if seconds >= self.min_run_s:
+                runs.append((seconds, name, sign))
+        if not runs:
+            return
+        runs.sort()
+        done = set()
+        start = time.monotonic()
+        try:
+            for _, name, sign in runs:
+                self.driver.set_pulse(name, self.joints[name].run_pulse(sign))
+            for seconds, name, sign in runs:
+                if not self.simulate:
+                    wait = start + seconds - time.monotonic()
+                    if wait > 0:
+                        time.sleep(wait)
+                j = self.joints[name]
+                self.driver.set_pulse(name, j.stop_us)
+                j.angle += sign * seconds * j.speed[sign]
+                done.add(name)
+        finally:
+            for _, name, _ in runs:
+                self.driver.set_pulse(name, self.joints[name].stop_us)
+                if name not in done:
+                    self.joints[name].angle = None  # interrupted: position unknown
 
     def move_to(self, x, y, z) -> None:
-        """Move the claw tip in a straight line to (x, y, z)."""
-        target = (x, y, z)
+        """Move the claw tip to (x, y, z), in short segments along a straight line."""
+        target = self.joint_angles(x, y, z)  # check it's reachable before moving
+        self.ensure_known()
         if self.position is None:
-            path = [target]
+            waypoints = [target]
         else:
-            dist = math.dist(self.position, target)
-            steps = max(1, math.ceil(dist / self.step_mm))
-            path = [tuple(p + (t - p) * i / steps for p, t in zip(self.position, target))
-                    for i in range(1, steps + 1)]
+            n = max(1, math.ceil(math.dist(self.position, (x, y, z)) / self.segment_mm))
+            waypoints = [self.joint_angles(*(p + (t - p) * i / n
+                                             for p, t in zip(self.position, (x, y, z))))
+                         for i in range(1, n + 1)]
+        self._log(f"move to ({x:.0f}, {y:.0f}, {z:.0f}) mm  -> joints: "
+                  + ", ".join(f"{n} {a:.1f}°" for n, a in target.items()))
+        for angles in waypoints:
+            self._drive(angles)
+        self._sleep(self.settle_s)
+        self.position = (x, y, z)
 
-        # Work out every step before moving, so an impossible move never starts.
-        plan = [self.servo_angles(*p) for p in path]
-        final = ", ".join(f"{n} {a:.1f}°" for n, a in plan[-1].items())
-        self._log(f"move to ({x:.0f}, {y:.0f}, {z:.0f}) mm  -> servos: {final}")
+    def home(self):
+        self.move_to(*self.home_xyz)
 
-        if self.last_angles is None:
-            self._confirm_first_move(plan[-1])
-        else:
-            plan = self._limit_speed(self.last_angles, plan)
-
-        for angles in plan:
-            for name, angle in angles.items():
-                self.driver.set_angle(name, angle)
-            time.sleep(self.step_delay)
-        time.sleep(self.settle_delay)
-        self.position = target
-        self.last_angles = plan[-1]
-
-    def _limit_speed(self, start: dict, plan: list) -> list:
-        """Split steps so no servo turns more than max_step_deg per step."""
-        out, prev = [], start
-        for angles in plan:
-            biggest = max(abs(angles[n] - prev[n]) for n in angles)
-            parts = max(1, math.ceil(biggest / self.max_step_deg))
-            for i in range(1, parts + 1):
-                out.append({n: prev[n] + (angles[n] - prev[n]) * i / parts for n in angles})
-            prev = angles
-        return out
-
-    def _confirm_first_move(self, angles: dict):
-        """The servos' current positions are unknown, so the first move is a
-        jump at full servo speed. Say where they're going and wait for Enter."""
-        if self.simulate:
+    # -- lining up --------------------------------------------------------- #
+    def jog(self, name: str, sign: int, seconds: float):
+        """Run one servo briefly (for lining up and calibration)."""
+        if name == "claw":
+            self.driver.set_pulse("claw", self._claw_pulse(sign))
+            self._sleep(seconds)
+            self.driver.set_pulse("claw", self.claw_cfg.get("stop_us", 1500))
+            self.claw_open, self.holding = None, False
             return
-        print("The arm's position is unknown, so this first move goes straight to:")
-        for name, angle in angles.items():
-            print(f"    {name:9s} {angle:6.1f}°")
-        self.prompt("Keep clear (and have the servo power switch in reach), "
-                    "then press Enter to move...")
+        j = self.joints[name]
+        self.driver.set_pulse(name, j.run_pulse(sign))
+        try:
+            self._sleep(seconds)
+        finally:
+            self.driver.set_pulse(name, j.stop_us)
+        if j.angle is not None:
+            j.angle += sign * seconds * j.speed[sign]
+        self.position = None
 
+    def parse_jog(self, text: str):
+        m = re.fullmatch(r"([bsec])([+-])(\d*\.?\d+)?", text.replace(" ", ""))
+        if not m:
+            raise ValueError("Type a letter (b, s, e, c), then + or -, e.g. s+ or e-0.3")
+        seconds = float(m.group(3)) if m.group(3) else self.jog_s
+        if not 0 < seconds <= 3:
+            raise ValueError("Use 3 seconds or less per nudge.")
+        return JOG_KEYS[m.group(1)], (1 if m.group(2) == "+" else -1), seconds
+
+    def jog_loop(self):
+        print(JOG_HELP)
+        while True:
+            try:
+                text = self.prompt("jog> ").strip().lower()
+            except EOFError:
+                break
+            if not text:
+                break
+            try:
+                self.jog(*self.parse_jog(text))
+            except ValueError as err:
+                print(err)
+
+    def align(self):
+        """Have the person line the arm up in the reference pose, then trust it."""
+        if self.simulate:
+            print("  [arm] (simulated) arm lined up in the reference pose")
+        else:
+            print(REFERENCE_HELP)
+            self.jog_loop()
+        for name, j in self.joints.items():
+            j.angle = self.reference[name]
+        self.position = None
+        self.claw_open, self.holding = True, False
+
+    def ensure_known(self):
+        if not self.known:
+            if not self.simulate:
+                print("The arm's position isn't known yet.")
+            self.align()
+
+    def sync(self):
+        """Go to the reference pose by dead reckoning, then let the person correct it."""
+        self.let_go_safely()
+        if self.known:
+            self._log("move to the reference pose")
+            self._drive({n: self.reference[n] for n in self.joints})
+        self.align()
+
+    # -- claw -------------------------------------------------------------- #
     def open_claw(self):
+        if self.claw_open:
+            self.holding = False
+            return
         self._log("open claw")
-        self.driver.set_angle("claw", self.claw_cfg["open_angle"])
-        self.holding = False
-        time.sleep(self.claw_delay)
+        self.driver.set_pulse("claw", self._claw_pulse(-1))
+        self._sleep(self.claw_cfg.get("open_s", 0.5))
+        self.driver.set_pulse("claw", self.claw_cfg.get("stop_us", 1500))
+        self.claw_open, self.holding = True, False
 
     def close_claw(self, piece_type: int = None):
-        """Close gradually onto a piece, then keep squeezing until open_claw().
+        """Close onto a piece, then keep a gentle squeeze until open_claw().
 
-        The final angle (closed_angle, or the piece's entry in closed_angles)
-        should be a few degrees past where the jaws touch the piece: the servo
-        then keeps pushing against it, and the pulse keeps being sent for the
-        whole carry, so the grip stays under constant pressure.
+        The claw closes for close_s seconds (or the piece's entry in
+        close_s_by_piece) so the jaws reach the piece and push against it,
+        then keeps pulsing squeeze_us past stop_us: a constant, gentle grip.
         """
         name = chess.piece_name(piece_type) if piece_type else None
-        target = self.claw_cfg.get("closed_angles", {}).get(name, self.claw_cfg["closed_angle"])
-        start = self.claw_cfg["open_angle"]
-        self._log(f"close claw to {target}° and hold" + (f" ({name})" if name else ""))
-        for i in range(1, self.claw_steps + 1):
-            self.driver.set_angle("claw", start + (target - start) * i / self.claw_steps)
-            time.sleep(self.claw_delay / self.claw_steps)
-        self.holding = True
-        time.sleep(self.claw_delay)
+        c = self.claw_cfg
+        seconds = c.get("close_s_by_piece", {}).get(name, c.get("close_s", 0.5))
+        self._log(f"close claw for {seconds} s and hold" + (f" ({name})" if name else ""))
+        self.driver.set_pulse("claw", self._claw_pulse(+1))
+        self._sleep(seconds)
+        self.driver.set_pulse("claw", self._claw_pulse(+1, c.get("squeeze_us", 25)))
+        self.claw_open, self.holding = False, True
+        self._sleep(0.2)
 
     def let_go_safely(self):
         """If holding a piece, have someone take it before the claw opens."""
@@ -524,20 +649,14 @@ class RobotArm:
             self.prompt("The claw is holding a piece. Hold it, then press Enter to open the claw...")
             self.open_claw()
 
-    def home(self):
-        self.move_to(*self.home_xyz)
-
-    def set_servo(self, name: str, angle: float):
-        """Raw servo control, for calibration."""
-        self.driver.set_angle(name, angle)
-        self.position = None  # position no longer known
-        self.last_angles = None
-
+    # -- shutting down ----------------------------------------------------- #
     def shutdown(self):
         try:
             self.let_go_safely()
-            self.home()
+            if self.known:
+                self.home()
         finally:
+            self.stop_all()
             self.driver.release()
 
     def __enter__(self):
@@ -649,12 +768,12 @@ class ChessMoveExecutor:
         for label, (x, y) in spots:
             for z in sorted(heights):
                 try:
-                    self.arm.servo_angles(x, y, z)
+                    self.arm.joint_angles(x, y, z)
                 except UnreachableError as err:
                     problems.append(f"{label} at z={z}: {err}")
                     break
         try:
-            self.arm.servo_angles(*self.arm.home_xyz)
+            self.arm.joint_angles(*self.arm.home_xyz)
         except UnreachableError as err:
             problems.append(f"home: {err}")
         return problems
@@ -677,47 +796,134 @@ def build_arm(config_path: str = DEFAULT_CONFIG, simulate: bool = False,
         raise ArmError(f"Unknown driver '{driver_name}'. Use one of: {', '.join(DRIVERS)}")
     driver = DRIVERS[driver_name](config["servos"])
     arm = RobotArm(config, driver, simulate=simulate, verbose=verbose)
+    if not simulate:
+        # A continuous-rotation servo keeps turning for as long as it gets a
+        # "move" pulse, and the hardware PWM pins keep pulsing even after this
+        # program ends. So stop every servo however the program exits.
+        atexit.register(_emergency_stop, arm)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(1))
     executor = ChessMoveExecutor(arm, BoardGeometry(config["board"]),
                                  Graveyard(config["graveyard"]), config["heights"])
     return arm, executor
 
 
-# Angle every servo is set to by `center`, and how to attach each part there.
-# arm_config.json's offsets match these poses: base 90, shoulder 0, elbow 90.
-CENTER_ANGLE = 90
-CENTER_POSE = {
-    "base": "the arm points straight across the board toward White (between the d and e files)",
-    "shoulder": "the upper arm (mid arm) points straight up",
-    "elbow": "the forearm is level with the board",
-    "wrist": "the claw points straight down",
-    "claw": "the jaws are about half open",
-}
+def _emergency_stop(arm):
+    try:
+        arm.stop_all()
+        arm.driver.release()
+    except Exception:
+        pass
+
+
+def save_setting(config_path: str, servo: str, values: dict):
+    """Write new values for one servo into arm_config.json."""
+    config = load_config(config_path)
+    config["servos"][servo].update(values)
+    text = json.dumps(config, indent=2, ensure_ascii=False)
+    # Keep small objects and lists (each servo, [x, y] points) on one line.
+    flat = re.compile(r"([\[{])\n\s*((?:[^\[\]{}]|\{\})*?)\n\s*([\]}])")
+    text = flat.sub(lambda m: m.group(1) + re.sub(r",\n\s*", ", ", m.group(2)) + m.group(3), text)
+    with open(config_path, "w") as f:
+        f.write(text + "\n")
+
+
+def _ask_yes(question: str) -> bool:
+    return input(question + " [y/N] ").strip().lower().startswith("y")
+
+
+def cmd_trim(arm: RobotArm, name: str, config_path: str):
+    """Find the pulse at which a servo stands still."""
+    cfg = load_config(config_path)["servos"][name]
+    us = cfg.get("stop_us", 1500)
+    print(f"Finding the {name} servo's stop point. It's still when it doesn't creep at all.")
+    print("Type + or - to change the pulse by 2 µs, ++ or -- for 10 µs, Enter when it's still.")
+    steps = {"+": 2, "-": -2, "++": 10, "--": -10}
+    while True:
+        arm.driver.set_pulse(name, us)
+        text = input(f"  {name}: {us} µs > ").strip()
+        if not text:
+            break
+        if text not in steps:
+            print("  Type +, -, ++ or --, or just Enter.")
+            continue
+        us += steps[text]
+    arm.driver.release()
+    print(f'{name}: "stop_us": {us}')
+    if _ask_yes("Save it to arm_config.json?"):
+        save_setting(config_path, name, {"stop_us": us})
+        print("Saved.")
+
+
+SPEED_DIRECTIONS = {"base": "turn LEFT (seen from behind the arm)",
+                    "shoulder": "lean BACK (upper arm tilting toward the arm's rear)",
+                    "elbow": "tip UP (forearm's far end rising)"}
+
+
+def cmd_speed(arm: RobotArm, name: str, seconds: float, config_path: str):
+    """Check a joint's direction, then measure its speed both ways."""
+    j = arm.joints[name]
+    print(f"Measuring the {name}'s speed. Start with the arm in a pose where the {name}")
+    print(f"can move about {seconds * 90:.0f}° both ways without hitting anything.")
+    input(f"Press Enter to nudge it the + way for a moment...")
+    arm.jog(name, +1, 0.3)
+    if not _ask_yes(f"Did it {SPEED_DIRECTIONS[name]}?"):
+        j.direction = -j.direction
+        print(f"OK, reversing it (direction {j.direction}).")
+    results = {}
+    for sign, label in ((+1, "plus"), (-1, "minus")):
+        way = SPEED_DIRECTIONS[name] if sign > 0 else "go the opposite way"
+        print(f"\nMark where the {name} points now (a pencil mark or a printed protractor helps).")
+        input(f"Press Enter to run it for {seconds} s (it should {way})...")
+        arm.jog(name, sign, seconds)
+        while True:
+            try:
+                deg = float(input("How many degrees did it move? ").strip())
+                if deg > 0:
+                    break
+            except ValueError:
+                pass
+            print("Enter a number of degrees above 0.")
+        results[f"deg_per_s_{label}"] = round(deg / seconds, 1)
+    results["direction"] = j.direction
+    arm.driver.release()
+    print(f"\n{name}: " + ", ".join(f'"{k}": {v}' for k, v in results.items()))
+    if _ask_yes("Save these to arm_config.json?"):
+        save_setting(config_path, name, results)
+        print("Saved.")
 
 
 def main() -> int:
     commands = """commands:
   check                  check every square is reachable (add --sim: nothing moves)
-  center [NAME ...]      set servos to 90° and hold, for attaching the arm parts
-                         (all four, or only the ones named, e.g. center shoulder)
-  servo NAME ANGLE       set one servo (base, shoulder, elbow, claw) to an angle 0-180
-  home                   move to the home position
+  trim NAME              find a servo's stop pulse, so it doesn't creep
+                         (NAME = base, shoulder, elbow or claw)
+  speed NAME [SECONDS]   check a joint's direction and measure its speed both ways
+                         (base, shoulder or elbow; runs 0.5 s each way by default)
+  jog                    nudge the joints by hand (b+, s-, e+0.3, c- ...)
+  pulse NAME MICROSECONDS  send one servo a raw pulse until Enter (1500 = about stop)
+  home                   line the arm up if needed, then go to the home position
   hover SQUARE [PIECE]   hover over a square, e.g. hover e4
   touch SQUARE [PIECE]   lower to a piece's grab height, e.g. touch e8 king
   claw open|close [PIECE]  open, or close and squeeze, the claw
   move FROM TO           pick up a piece and put it down, e.g. move e7 e5
 
+calibrate in this order: trim each servo, then speed base / shoulder / elbow,
+then set the claw's open_s / close_s in arm_config.json.
+
 examples:
   python3 robot_arm.py --sim check
-  python3 robot_arm.py center
-  python3 robot_arm.py servo claw 90
+  python3 robot_arm.py trim elbow
+  python3 robot_arm.py speed base 1
   python3 robot_arm.py hover e4"""
     ap = argparse.ArgumentParser(description="Calibrate and test the chess robot arm.",
                                  epilog=commands,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--sim", action="store_true", help="No hardware; just print motions")
-    ap.add_argument("command", nargs="?", choices=["check", "center", "servo", "home",
-                                                   "hover", "touch", "claw", "move"])
+    ap.add_argument("command", nargs="?",
+                    choices=["check", "trim", "speed", "jog", "pulse", "home",
+                             "hover", "touch", "claw", "move"])
     ap.add_argument("args", nargs="*")
     a = ap.parse_args()
     if a.command is None:
@@ -726,6 +932,14 @@ examples:
         return 1
 
     arm, executor = build_arm(a.config, simulate=a.sim, verbose=True)
+    servo_names = list(arm.joints) + ["claw"]
+
+    def servo_arg(i=0, joints_only=False):
+        allowed = list(arm.joints) if joints_only else servo_names
+        if len(a.args) <= i or a.args[i] not in allowed:
+            raise ValueError(f"Name a servo: {', '.join(allowed)}")
+        return a.args[i]
+
     try:
         if a.command == "check":
             problems = executor.verify()
@@ -735,35 +949,25 @@ examples:
                   if not problems else f"{len(problems)} problem(s) found.")
             return 1 if problems else 0
 
-        servo_names = list(arm.joints) + ["claw"]
-
-        if a.command == "center":
-            names = a.args or servo_names
-            unknown = [n for n in names if n not in servo_names]
-            if unknown:
-                raise ValueError(f"Unknown servo {', '.join(unknown)}. "
-                                 f"Use: {', '.join(servo_names)}")
-            print(f"This sets {', '.join(names)} to {CENTER_ANGLE}° at full speed.")
-            print("Take the arm parts off those servos first (or keep well clear).")
-            input("Press Enter to centre them...")
-            for name in names:
-                arm.set_servo(name, CENTER_ANGLE)
-                print(f"  {name} at {CENTER_ANGLE}°")
-                time.sleep(0.3)  # one at a time, to avoid a big current spike
-            print()
-            for name in names:
-                print(f"  {name:9s} attach so that {CENTER_POSE[name]}")
-            input("\nThe servos are holding at 90°. Attach the parts without forcing the "
-                  "shafts round,\nthen press Enter to release them...")
+        if a.command == "trim":
+            cmd_trim(arm, servo_arg(), a.config)
+            return 0
+        if a.command == "speed":
+            name = servo_arg(joints_only=True)
+            cmd_speed(arm, name, float(a.args[1]) if len(a.args) > 1 else 0.5, a.config)
+            return 0
+        if a.command == "jog":
+            arm.jog_loop()
+            arm.stop_all()
             arm.driver.release()
             return 0
-
-        if a.command == "servo":
-            name, angle = a.args[0], float(a.args[1])
-            if name not in servo_names:
-                raise ValueError(f"Unknown servo {name}. Use: {', '.join(servo_names)}")
-            arm.set_servo(name, angle)
-            input(f"{name} at {angle}°. Press Enter to release...")
+        if a.command == "pulse":
+            name, us = servo_arg(), int(a.args[1]) if len(a.args) > 1 else None
+            if us is None or not 500 <= us <= 2500:
+                raise ValueError("Give a pulse from 500 to 2500 µs, e.g. pulse elbow 1500")
+            arm.driver.set_pulse(name, us)
+            input(f"{name} getting {us} µs pulses. Press Enter to stop...")
+            arm.stop_all()
             arm.driver.release()
             return 0
 
@@ -776,23 +980,38 @@ examples:
             z = (executor.travel_height(piece) if a.command == "hover"
                  else executor.grip_height(piece))
             arm.home()
-            arm.move_to(x, y, z)
+            arm.move_to(x, y, executor.travel_height(piece))
+            if a.command == "touch":
+                arm.move_to(x, y, z)
             input("Press Enter to return home...")
+            if a.command == "touch":
+                arm.move_to(x, y, executor.travel_height(piece))
         elif a.command == "claw":
-            if a.args[0] == "open":
+            arm.ensure_known()
+            if a.args and a.args[0] == "open":
+                arm.claw_open = False  # open it even if it thinks it's open
                 arm.open_claw()
-            else:
+            elif a.args and a.args[0] == "close":
                 arm.close_claw(chess.PIECE_NAMES.index(a.args[1]) if len(a.args) > 1 else None)
+            else:
+                raise ValueError("Use: claw open, or claw close [PIECE]")
             input("Press Enter to finish...")
         elif a.command == "move":
             frm, to = chess.parse_square(a.args[0]), chess.parse_square(a.args[1])
             arm.home()
             executor.move_piece(frm, to, chess.PAWN)  # grips at pawn height
         arm.shutdown()
-    except (ArmError, IndexError, ValueError) as err:
-        print("Error:", err, file=sys.stderr)
-        arm.let_go_safely()
-        arm.driver.release()
+    except (ArmError, IndexError, ValueError, KeyboardInterrupt) as err:
+        if isinstance(err, KeyboardInterrupt):
+            print("\nStopped.")
+        else:
+            print("Error:", err, file=sys.stderr)
+        arm.stop_all()
+        try:
+            arm.let_go_safely()
+        finally:
+            arm.stop_all()
+            arm.driver.release()
         return 1
     return 0
 

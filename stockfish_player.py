@@ -218,7 +218,7 @@ class ConsoleInterface:
 
     HELP = (
         "Enter a move like e4, Nf3, O-O, exd5, e8=Q (or UCI: e2e4, e7e8q).\n"
-        "Commands: board, fen, undo, new, help, quit"
+        "Commands: board, fen, undo, new, help, quit (and sync, with the arm)"
     )
 
     def __init__(self, game: ChessGame, executor=None, ask_difficulty: bool = True):
@@ -232,6 +232,8 @@ class ConsoleInterface:
             self._choose_difficulty()
         print(f"Difficulty: {self.game.engine.difficulty}")
         print(self.HELP)
+        if self.executor is not None:
+            print("Arm: type 'sync' any time the arm has drifted, to line it up again.")
         self._engine_turn_if_needed()
 
         while True:
@@ -331,6 +333,11 @@ class ConsoleInterface:
                 print("Nothing to undo.")
         elif cmd == "new":
             self._new_game()
+        elif cmd == "sync" and self.executor is not None:
+            arm = self.executor.arm
+            arm.sync()  # back to the reference pose, then the player corrects it
+            arm.home()
+            print("Arm lined up again.")
         else:
             return False
         return True

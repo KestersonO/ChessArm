@@ -1,33 +1,14 @@
 {
   "driver": "gpio",
   "servos": {
-    "base": {"pin": 17, "offset": 90, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
-    "shoulder": {"pin": 18, "offset": 0, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
-    "elbow": {"pin": 27, "offset": 90, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
-    "claw": {
-      "pin": 19,
-      "min_pulse_us": 500,
-      "max_pulse_us": 2500,
-      "open_angle": 60,
-      "closed_angle": 115,
-      "closed_angles": {"pawn": 118, "knight": 112, "bishop": 115, "rook": 110, "queen": 112, "king": 110}
-    }
+    "base": {"pin": 17, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": -90, "max_angle": 90},
+    "shoulder": {"pin": 18, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": 10, "max_angle": 170},
+    "elbow": {"pin": 27, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": -90, "max_angle": 60},
+    "claw": {"pin": 19, "stop_us": 1500, "drive_us": 80, "direction": 1, "open_s": 0.5, "close_s": 0.5, "close_s_by_piece": {}, "squeeze_us": 25}
   },
-  "geometry": {
-    "base_height": 38.92,
-    "upper_arm": 100,
-    "forearm": 107.6,
-    "elbow_mode": "absolute",
-    "claw_mount": "rigid",
-    "tool_length": 27,
-    "tool_drop": 0
-  },
-  "board": {
-    "square_size": 20.9,
-    "arm_side": "black",
-    "near_edge_distance": 37.25,
-    "side_offset": 0
-  },
+  "reference": {"base": 0, "shoulder": 90, "elbow": 0},
+  "geometry": {"base_height": 38.92, "upper_arm": 100, "forearm": 107.6, "elbow_mode": "absolute", "claw_mount": "rigid", "tool_length": 27, "tool_drop": 0},
+  "board": {"square_size": 20.9, "arm_side": "black", "near_edge_distance": 37.25, "side_offset": 0},
   "heights": {
     "tallest_piece": 50.64,
     "clearance": 10,
@@ -42,12 +23,5 @@
     "slots": 15
   },
   "home": [100, 0, 130],
-  "motion": {
-    "step_mm": 5,
-    "step_delay": 0.02,
-    "max_speed_deg_s": 30,
-    "settle_delay": 0.3,
-    "claw_delay": 0.4,
-    "claw_close_steps": 10
-  }
+  "motion": {"segment_mm": 15, "settle_s": 0.15, "jog_s": 0.1, "min_run_s": 0.02}
 }
