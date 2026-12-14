@@ -69,8 +69,8 @@ Use your Pi's username and hostname if they aren't `pi` / `raspberrypi`.
 
 ## 2. Software on the Pi
 
-The servos are driven with no daemon: the claw and shoulder use the Pi's two
-**hardware PWM** channels (steady pulses), and the base and forearm use
+The servos are driven with no daemon: the base and shoulder use the Pi's two
+**hardware PWM** channels (steady pulses), and the forearm and claw use
 **lgpio** (software-timed pulses). pigpio / `pigpiod` is not used.
 
 ### 2a. Check what's installed
@@ -150,8 +150,9 @@ Notes:
   ```bash
   sudo usermod -aG gpio $USER
   ```
-- If hardware PWM isn't on, everything still works, but the claw and shoulder
-  use software pulses too. The game prints a note when that happens.
+- If hardware PWM isn't on, everything still works, but the base and shoulder
+  use software pulses too, and the base will jitter. The game prints a note
+  when that happens.
 
 ### 2d. If you set up pigpiod before
 
@@ -171,16 +172,19 @@ program where it is with `--path`, e.g.
 
 | Servo              | GPIO (BCM) | Physical pin |
 |--------------------|-----------:|-------------:|
-| Base (rotation)    | 17         | 11           |
+| Base (rotation)    | 19         | 35           |
 | Shoulder (mid arm) | 18         | 12           |
 | Forearm (elbow)    | 27         | 13           |
-| Claw               | 19         | 35           |
+| Claw               | 17         | 11           |
 
 - Servo **signal** wires go to the GPIO pins above. GPIO 18 and 19 are the
-  hardware PWM pins, giving the steadiest pulses, so they're used for the
-  servos that hold still under load: the shoulder (holding the arm up) and
-  the claw (squeezing a piece). Any other pin works for the base and forearm;
-  change `"pin"` in `arm_config.json` if you use different ones.
+  hardware PWM pins, giving the steadiest pulses. The base gets one because
+  it's a positional servo: it follows the pulse width exactly, so the small
+  timing wobble of software pulses makes it jitter back and forth. The
+  shoulder gets the other because it holds the arm up. The FS90Rs on the
+  forearm and claw don't mind software pulses. Any other free pin works for
+  the forearm and claw; change `"pin"` in `arm_config.json` if you use
+  different ones.
 - Both kinds of servo have three wires: signal (yellow/orange), power (red),
   ground (brown/black).
 - Servo **power** (red/black) goes to a **separate 5–6 V supply** that can give
@@ -529,7 +533,8 @@ off-centre, type `sync`. Doing it every few moves keeps it accurate.
 | `lgpio not installed` | `sudo apt install python3-lgpio` (see section 2b). |
 | `Cannot set up hardware PWM` | Add your user to the `gpio` group (section 2c), or run with `sudo`. |
 | Note about software pulses on GPIO 18/19 | Hardware PWM isn't on: see section 2c. |
-| Base or forearm servo twitches slightly | Normal for software pulses. If it's bad, check the servo supply can give enough current. |
+| Base jitters back and forth | Its signal wire must be on GPIO 19 (physical pin 35) with hardware PWM on (section 2c). If it still jitters, check the servo supply can give enough current and its ground is joined to the Pi's. |
+| Forearm or claw servo twitches slightly | Normal for software pulses. If it's bad, check the servo supply can give enough current. |
 | Base points beside the board's centre line | Run `python3 robot_arm.py servo base` to set its `offset`. |
 | `servo angle ... outside 0-180` from `check` | The base's `offset` leaves too little room one way: re-mount the servo horn nearer the middle, then run `servo base` again. |
 | `trim` / `speed` says the base is positional | That's right: the base doesn't need them. Use `servo base`. |
