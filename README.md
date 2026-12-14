@@ -207,6 +207,42 @@ match this arm (forearm servo at the base, claw tilts with the forearm).
 
 ### 4b. Servo offsets (`"servos"`)
 
+**Easiest way: centre the servos, then attach the parts.** Take the arm parts
+(horns/linkages) off the base, shoulder and forearm servos, then run:
+
+```bash
+python3 robot_arm.py center
+```
+
+After you press Enter, it sets every servo to 90° and holds them there. While
+they hold, attach each part in this position, without forcing the shaft round:
+
+| Servo    | Attach so that…                                                     | Offset |
+|----------|---------------------------------------------------------------------|--------|
+| base     | the arm points straight across the board toward White (between the d and e files) | 90 |
+| shoulder | the upper arm (mid arm) points **straight up**                      | 0      |
+| elbow    | the forearm is **level** with the board                             | 90     |
+| claw     | the jaws are about half open                                        | –      |
+
+`arm_config.json` already has these offsets. Press Enter again to release
+the servos when you're done. To redo only some, name them:
+`python3 robot_arm.py center shoulder elbow`.
+
+The gear teeth on a servo shaft (often 25, about 14° apart) mean a part may
+sit a few degrees off. Pick the closest tooth, then fine-tune: nudge the
+servo with e.g. `python3 robot_arm.py servo shoulder 93` until the part is
+exactly in position. The offset is then that angle for the base and elbow,
+or that angle minus 90 for the shoulder (e.g. 93 → offset 3).
+
+Then check each servo's `direction` (table below): try an angle a little
+above 90 and see which way the part moves.
+
+The shoulder is mounted pointing straight up, not level, because reaching
+the whole board needs the upper arm to swing from about 29° to 149° above
+level. That only fits a servo's 0–180° range if straight up is at 90°.
+
+**Or find the offsets with the parts already attached:**
+
 Set a servo to a raw angle with:
 
 ```bash

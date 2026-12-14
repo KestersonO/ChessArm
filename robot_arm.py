@@ -682,9 +682,23 @@ def build_arm(config_path: str = DEFAULT_CONFIG, simulate: bool = False,
     return arm, executor
 
 
+# Angle every servo is set to by `center`, and how to attach each part there.
+# arm_config.json's offsets match these poses: base 90, shoulder 0, elbow 90.
+CENTER_ANGLE = 90
+CENTER_POSE = {
+    "base": "the arm points straight across the board toward White (between the d and e files)",
+    "shoulder": "the upper arm (mid arm) points straight up",
+    "elbow": "the forearm is level with the board",
+    "wrist": "the claw points straight down",
+    "claw": "the jaws are about half open",
+}
+
+
 def main() -> int:
     commands = """commands:
   check                  check every square is reachable (add --sim: nothing moves)
+  center [NAME ...]      set servos to 90° and hold, for attaching the arm parts
+                         (all four, or only the ones named, e.g. center shoulder)
   servo NAME ANGLE       set one servo (base, shoulder, elbow, claw) to an angle 0-180
   home                   move to the home position
   hover SQUARE [PIECE]   hover over a square, e.g. hover e4
@@ -694,6 +708,7 @@ def main() -> int:
 
 examples:
   python3 robot_arm.py --sim check
+  python3 robot_arm.py center
   python3 robot_arm.py servo claw 90
   python3 robot_arm.py hover e4"""
     ap = argparse.ArgumentParser(description="Calibrate and test the chess robot arm.",
@@ -701,8 +716,8 @@ examples:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--sim", action="store_true", help="No hardware; just print motions")
-    ap.add_argument("command", nargs="?", choices=["check", "servo", "home", "hover",
-                                                   "touch", "claw", "move"])
+    ap.add_argument("command", nargs="?", choices=["check", "center", "servo", "home",
+                                                   "hover", "touch", "claw", "move"])
     ap.add_argument("args", nargs="*")
     a = ap.parse_args()
     if a.command is None:
@@ -720,8 +735,33 @@ examples:
                   if not problems else f"{len(problems)} problem(s) found.")
             return 1 if problems else 0
 
+        servo_names = list(arm.joints) + ["claw"]
+
+        if a.command == "center":
+            names = a.args or servo_names
+            unknown = [n for n in names if n not in servo_names]
+            if unknown:
+                raise ValueError(f"Unknown servo {', '.join(unknown)}. "
+                                 f"Use: {', '.join(servo_names)}")
+            print(f"This sets {', '.join(names)} to {CENTER_ANGLE}° at full speed.")
+            print("Take the arm parts off those servos first (or keep well clear).")
+            input("Press Enter to centre them...")
+            for name in names:
+                arm.set_servo(name, CENTER_ANGLE)
+                print(f"  {name} at {CENTER_ANGLE}°")
+                time.sleep(0.3)  # one at a time, to avoid a big current spike
+            print()
+            for name in names:
+                print(f"  {name:9s} attach so that {CENTER_POSE[name]}")
+            input("\nThe servos are holding at 90°. Attach the parts without forcing the "
+                  "shafts round,\nthen press Enter to release them...")
+            arm.driver.release()
+            return 0
+
         if a.command == "servo":
             name, angle = a.args[0], float(a.args[1])
+            if name not in servo_names:
+                raise ValueError(f"Unknown servo {name}. Use: {', '.join(servo_names)}")
             arm.set_servo(name, angle)
             input(f"{name} at {angle}°. Press Enter to release...")
             arm.driver.release()

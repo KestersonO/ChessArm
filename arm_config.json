@@ -2,8 +2,8 @@
   "driver": "gpio",
   "servos": {
     "base": {"pin": 17, "offset": 90, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
-    "shoulder": {"pin": 18, "offset": 10, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
-    "elbow": {"pin": 27, "offset": 135, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
+    "shoulder": {"pin": 18, "offset": 0, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
+    "elbow": {"pin": 27, "offset": 90, "direction": 1, "min_angle": 0, "max_angle": 180, "min_pulse_us": 500, "max_pulse_us": 2500},
     "claw": {
       "pin": 19,
       "min_pulse_us": 500,
