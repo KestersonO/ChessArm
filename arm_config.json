@@ -1,10 +1,10 @@
 {
   "driver": "gpio",
   "servos": {
-    "base": {"pin": 17, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": -90, "max_angle": 90},
-    "shoulder": {"pin": 18, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": 10, "max_angle": 170},
-    "elbow": {"pin": 27, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": -90, "max_angle": 60},
-    "claw": {"pin": 19, "stop_us": 1500, "drive_us": 80, "direction": 1, "open_s": 0.5, "close_s": 0.5, "close_s_by_piece": {}, "squeeze_us": 25}
+    "base": {"type": "positional", "pin": 17, "offset": 90, "direction": 1, "min_pulse_us": 500, "max_pulse_us": 2500, "max_speed_deg_s": 60, "min_angle": -90, "max_angle": 90},
+    "shoulder": {"type": "continuous", "pin": 18, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": 10, "max_angle": 170},
+    "elbow": {"type": "continuous", "pin": 27, "stop_us": 1500, "drive_us": 80, "direction": 1, "deg_per_s_plus": 60, "deg_per_s_minus": 60, "min_angle": -90, "max_angle": 60},
+    "claw": {"type": "continuous", "pin": 19, "stop_us": 1500, "drive_us": 80, "direction": 1, "open_s": 0.5, "close_s": 0.5, "close_s_by_piece": {}, "squeeze_us": 25}
   },
   "reference": {"base": 0, "shoulder": 90, "elbow": 0},
   "geometry": {"base_height": 38.92, "upper_arm": 100, "forearm": 107.6, "elbow_mode": "absolute", "claw_mount": "rigid", "tool_length": 27, "tool_drop": 0},
@@ -23,5 +23,5 @@
     "slots": 15
   },
   "home": [100, 0, 130],
-  "motion": {"segment_mm": 15, "settle_s": 0.15, "jog_s": 0.1, "min_run_s": 0.02}
+  "motion": {"segment_mm": 15, "settle_s": 0.15, "jog_s": 0.1, "min_run_s": 0.02, "tick_s": 0.02}
 }
